@@ -57,7 +57,7 @@ sealed class Config
         lock (gate) File.WriteAllText(FilePath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
     }
 
-    public Screen Me => Screens.Find(s => s.Id == DeviceId);
+    [System.Text.Json.Serialization.JsonIgnore] public Screen Me => Screens.Find(s => s.Id == DeviceId);
 
     // Adds a screen for id (to the right of everything) or updates its name and size in place.
     public void EnsureScreen(string id, string name, int w, int h)
@@ -86,6 +86,27 @@ sealed class Config
         Screens = Screens.Where(s => s.Id != id).ToList();
         if (!Forgotten.Contains(id)) Forgotten = [.. Forgotten, id];
         LayoutStamp = DateTime.UtcNow.Ticks;
+    }
+}
+
+// Small diagnostic log next to the config (deskbridge.log), so cross-PC problems can be traced after the fact.
+static class Log
+{
+    static readonly object gate = new();
+    static string FilePath => Path.Combine(AppContext.BaseDirectory, "deskbridge.log");
+
+    public static void Write(string s)
+    {
+        try
+        {
+            lock (gate)
+            {
+                var f = new FileInfo(FilePath);
+                if (f.Exists && f.Length > 1 << 20) f.Delete(); // keep it small
+                File.AppendAllText(FilePath, $"{DateTime.Now:HH:mm:ss.fff} {s}{Environment.NewLine}");
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 }
 
@@ -408,6 +429,7 @@ sealed class Net
             foreach (var p in cfg.Peers) cfg.EnsureScreen(p.Id, p.Name, p.Id == i.Id ? i.W : 0, p.Id == i.Id ? i.H : 0);
             try { cfg.Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
+        Log.Write($"connected {i.Name} {i.W}x{i.H}; layout: " + string.Join(" ", cfg.Screens.Select(s => $"{s.Name}@{s.X},{s.Y} {s.W}x{s.H}")));
         Notify("연결됨: " + i.Name);
         kick.Set(); // dial newly introduced peers now
         return i.Id;

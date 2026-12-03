@@ -35,7 +35,15 @@ static class Native
         SendInput(1, [new INPUT { type = 0, u = new InputUnion { mi = new MOUSEINPUT { dx = dx, dy = dy, mouseData = data, dwFlags = flags } } }], Marshal.SizeOf<INPUT>());
 
     // Absolute move over the whole virtual desktop (all monitors).
-    public static void MoveAbs(int x, int y, Rectangle vs) =>
+    // SetCursorPos moves the pointer even when SendInput's absolute move is ignored (seen on laptops whose pointer is a
+    // touchpad/touchscreen); SendInput still follows so apps get real mouse-move input (hover, drag and drop).
+    public static void MoveAbs(int x, int y, Rectangle vs)
+    {
+        SetCursorPos(x, y);
+        MoveAbsInput(x, y, vs);
+    }
+
+    static void MoveAbsInput(int x, int y, Rectangle vs) =>
         Mouse((int)((x - vs.Left) * 65535L / Math.Max(1, vs.Width - 1)), (int)((y - vs.Top) * 65535L / Math.Max(1, vs.Height - 1)), 0, 0x0001 | 0x8000 | 0x4000);
 
     // btn: 0 left, 1 right, 2 middle

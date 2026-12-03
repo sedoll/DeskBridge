@@ -84,6 +84,7 @@ sealed class App : Form
     string controller;                // controlled: who is driving this PC
     int rx, ry;
     bool injLeftDown;
+    int movesLogged;
     readonly HashSet<(ushort vk, ushort scan, bool ext)> injKeys = [];
     DateTime clipIgnoreUntil;
 
@@ -230,6 +231,8 @@ sealed class App : Form
                     (rx, ry) = (vs.Left + x, vs.Top + y);
                     MoveAbs(rx, ry, vs);
                     ForceCursorVisible();
+                    movesLogged = 0;
+                    Log.Write($"enter from {from}: ({x},{y}) screen {vs} -> cursor {Cursor.Position}");
                     break;
                 }
             case Msg.Move:
@@ -238,6 +241,7 @@ sealed class App : Form
                     if (!fromController || capturing) break;
                     (rx, ry) = (vs.Left + x, vs.Top + y);
                     MoveAbs(rx, ry, vs);
+                    if (movesLogged++ < 5) Log.Write($"move to ({rx},{ry}) -> cursor {Cursor.Position}"); // requested vs actual
                     break;
                 }
             case Msg.Button:
@@ -475,6 +479,7 @@ sealed class App : Form
         var l = net.Get(u.Id);
         if (l == null) { BackToLocal(center); return; }
         target = u;
+        Log.Write($"control -> {u.Name} at ({x - u.X},{y - u.Y}) of {u.W}x{u.H}");
         l.Send(Msg.Enter, Bytes(w => { w.Write(x - u.X); w.Write(y - u.Y); w.Write(holder ?? ""); }));
     }
 
