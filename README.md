@@ -1,5 +1,7 @@
 # DeskBridge
 
+**한국어** | [English](README.en.md)
+
 마우스 하나, 키보드 하나로 PC를 최대 4대까지 함께 쓰는 프로그램입니다 (Mouse Without Borders / Synergy 같은 방식).
 마우스를 화면 가장자리로 밀면 옆에 배치한 PC로 넘어갑니다.
 
