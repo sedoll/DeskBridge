@@ -57,6 +57,63 @@ sealed class Catcher : Form
     }
 }
 
+// Small tag next to the cursor while files dragged from some PC are being carried: icon + "a.txt 외 2개".
+// Click-through and never activated, so it doesn't get in the way of the drop.
+sealed class Badge : Form
+{
+    readonly PictureBox icon = new() { Size = new Size(32, 32), SizeMode = PictureBoxSizeMode.CenterImage, Margin = new Padding(6, 4, 2, 4) };
+    readonly Label text = new() { AutoSize = true, ForeColor = Color.White, Font = new Font("Malgun Gothic", 9.5f, FontStyle.Bold), Margin = new Padding(2, 11, 10, 4) };
+    string shown;
+
+    public Badge()
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        TopMost = true;
+        StartPosition = FormStartPosition.Manual;
+        BackColor = Color.FromArgb(32, 110, 210);
+        Opacity = 0.93;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = new Padding(0) };
+        row.Controls.AddRange([icon, text]);
+        Controls.Add(row);
+        SizeChanged += (_, _) =>
+        {
+            using var path = new System.Drawing.Drawing2D.GraphicsPath();
+            int r = 12, w = Width, h = Height;
+            path.AddArc(0, 0, r, r, 180, 90); path.AddArc(w - r, 0, r, r, 270, 90);
+            path.AddArc(w - r, h - r, r, r, 0, 90); path.AddArc(0, h - r, r, r, 90, 90);
+            Region = new Region(path); // rounded corners
+        };
+    }
+
+    // "D|" folder or "F|" file(s), then the text shown.
+    public static string Describe(string[] files)
+    {
+        if (files == null || files.Length == 0) return "F|파일";
+        var first = Path.GetFileName(Path.TrimEndingDirectorySeparator(files[0]));
+        return (files.Length == 1 && Directory.Exists(files[0]) ? "D|" : "F|") + first + (files.Length > 1 ? $" 외 {files.Length - 1}개" : "");
+    }
+
+    public void Set(string label)
+    {
+        if (label == shown) return;
+        shown = label;
+        bool folder = label.StartsWith("D|");
+        text.Text = label.Length > 2 && label[1] == '|' ? label[2..] : label;
+        icon.Image?.Dispose();
+        icon.Image = StockIcon(folder ? 3u : 0u); // SIID_FOLDER / SIID_DOCNOASSOC
+    }
+
+    protected override bool ShowWithoutActivation => true;
+
+    protected override CreateParams CreateParams
+    {
+        get { var cp = base.CreateParams; cp.ExStyle |= 0x80 | 0x08000000 | 0x20 | 0x08; return cp; } // TOOLWINDOW | NOACTIVATE | TRANSPARENT | TOPMOST
+    }
+}
+
 // The PC whose physical mouse moves is the controller: it tracks the cursor across the whole layout itself and sends
 // the PC under it absolute positions. Controlled PCs only inject what they are told.
 sealed class App : Form
@@ -67,6 +124,7 @@ sealed class App : Form
     readonly Net net;
     readonly NotifyIcon tray;
     readonly Catcher catcher = new();
+    readonly Badge badge = new();
     readonly HookProc mouseProc, keyProc; // kept alive: the hooks call into these delegates
     IntPtr mouseHook, keyHook;
 
@@ -77,6 +135,7 @@ sealed class App : Form
     Point center;
     volatile bool capturing;
     string holder;                    // PC holding the files of the drag in progress (may be this one), else null
+    volatile string holderLabel;      // what those files are, for the badge next to the cursor ("F|a.txt 외 2개")
     Screen target;                    // controlling: screen under the cursor
     int wx, wy;                       // controlling: cursor in layout coordinates
     bool remoteLeftDown;              // controlling: left button pressed on the target
@@ -176,6 +235,17 @@ sealed class App : Form
         mouseHook = SetWindowsHookEx(WH_MOUSE_LL, mouseProc, mod, 0);
         keyHook = SetWindowsHookEx(WH_KEYBOARD_LL, keyProc, mod, 0);
         net.Start();
+        // "carrying files" badge: shown on whichever PC the cursor is on while files from a drag are held
+        var badgeTimer = new System.Windows.Forms.Timer { Interval = 30 };
+        badgeTimer.Tick += (_, _) =>
+        {
+            if (holder == null || mode == Mode.Controlling) { if (badge.Visible) badge.Hide(); return; }
+            badge.Set(holderLabel ?? "F|파일");
+            var p = Cursor.Position;
+            badge.Location = new Point(p.X + 18, p.Y + 22); // off the hotspot, so it never sits under the drop point
+            if (!badge.Visible) badge.Show();
+        };
+        badgeTimer.Start();
         Log.Write($"start {Environment.MachineName} id {cfg.DeviceId[..8]} screen {vs} config {Config.FilePath}");
         if (Environment.GetCommandLineArgs().Contains("--debug")) { Log.Verbose = true; ShowDebug(); }
     }
@@ -306,6 +376,7 @@ sealed class App : Form
     {
         int x = r.ReadInt32(), y = r.ReadInt32();
         var h = r.ReadString();
+        holderLabel = r.BaseStream.Position < r.BaseStream.Length ? r.ReadString() : null; // absent from older versions
         if (mode == Mode.Controlled && controller != from) ReleaseInjected();
         holder = h == "" ? null : h;
         controller = from;
@@ -337,7 +408,7 @@ sealed class App : Form
                         capturing = false;
                         if (files != null) { heldFiles = files; injLeftDown = false; }
                         StopControlled();
-                        net.Get(from)?.Send(Msg.Return, Bytes(w => w.Write(files != null)));
+                        net.Get(from)?.Send(Msg.Return, Bytes(w => { w.Write(files != null); w.Write(Badge.Describe(files)); }));
                     });
                     break;
                 }
@@ -347,7 +418,7 @@ sealed class App : Form
                     if (!capturing || mode != Mode.Controlling || target?.Id != from) break;
                     captureTimeout?.Dispose();
                     capturing = false;
-                    if (holds) holder = from;
+                    if (holds) (holder, holderLabel) = (from, r.BaseStream.Position < r.BaseStream.Length ? r.ReadString() : null);
                     SwitchTo(pending.s, pending.x, pending.y);
                     break;
                 }
@@ -374,6 +445,7 @@ sealed class App : Form
             ReleaseInjected();
             mode = Mode.Local;
             controller = null;
+            holder = null; // the drag goes on with the cursor (the controller keeps track of it); hides the badge here
         }
     }
 
@@ -477,7 +549,7 @@ sealed class App : Form
             BeginInvoke(() => CaptureDrag(pt, files =>
             {
                 capturing = false;
-                if (files != null) { heldFiles = files; holder = cfg.DeviceId; }
+                if (files != null) { heldFiles = files; holder = cfg.DeviceId; holderLabel = Badge.Describe(files); }
                 SwitchOut(u, x, y);
             }));
         }
@@ -538,7 +610,7 @@ sealed class App : Form
         if (l == null) { BackToLocal(center); return; }
         target = u;
         Log.Write($"control -> {u.Name} at ({x - u.X},{y - u.Y}) of {u.W}x{u.H}");
-        l.Send(Msg.Enter, Bytes(w => { w.Write(x - u.X); w.Write(y - u.Y); w.Write(holder ?? ""); }));
+        l.Send(Msg.Enter, Bytes(w => { w.Write(x - u.X); w.Write(y - u.Y); w.Write(holder ?? ""); w.Write(holderLabel ?? ""); }));
     }
 
     void ReleaseInjected()

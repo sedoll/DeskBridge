@@ -104,6 +104,24 @@ static class Native
         savedMouseKeys = null;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct SHSTOCKICONINFO { public uint cbSize; public IntPtr hIcon; public int iSysImageIndex, iIcon; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szPath; }
+    [DllImport("shell32.dll")] static extern int SHGetStockIconInfo(uint siid, uint flags, ref SHSTOCKICONINFO info);
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+
+    // Windows' own 32px icon for a stock item (file, folder, ...); null if unavailable.
+    public static Bitmap StockIcon(uint siid)
+    {
+        var info = new SHSTOCKICONINFO { cbSize = (uint)Marshal.SizeOf<SHSTOCKICONINFO>() };
+        if (SHGetStockIconInfo(siid, 0x100, ref info) != 0) return null; // SHGSI_ICON
+        using (var ic = Icon.FromHandle(info.hIcon))
+        {
+            var bmp = ic.ToBitmap();
+            DestroyIcon(info.hIcon);
+            return bmp;
+        }
+    }
+
     public static bool LeftDown() => (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
 
     public static IntPtr RootWindowAt(Point p) => GetAncestor(WindowFromPoint(new POINT { X = p.X, Y = p.Y }), 2);
