@@ -1,6 +1,8 @@
+<img src="docs/icon.png" width="96" alt="">
+
 # DeskBridge
 
-[한국어](README.md) | **English**
+[한국어](README.md) | **English** | [简体中文](README.zh.md) | [日本語](README.ja.md) | [Español](README.es.md) | [Français](README.fr.md)
 
 Use up to 4 PCs with one mouse and one keyboard (like Mouse Without Borders or Synergy).
 Push the mouse past the edge of the screen and it moves on to the PC placed next to it.
@@ -35,6 +37,7 @@ To remove a PC, select it in the **Connected PCs** (연결된 PC) list in Settin
 
 Tray icon menu: **Disconnect / Reconnect** (연결 끊기 / 다시 연결), Settings (설정), Debug window (디버그 창), Exit (종료).
 Press **Pause** to bring the mouse straight back to your own PC.
+Running `DeskBridge.exe` again doesn't start a second copy; it opens the settings of the one already running.
 
 ### Linux (Xorg session)
 ```bash
@@ -45,6 +48,7 @@ chmod +x deskbridge
 ```
 Wayland sessions are not supported (choose an "Xorg" session on the login screen).
 File drag and drop and image clipboard are not available on Linux.
+If the ufw firewall is on, open the port: `sudo ufw allow 24850`.
 
 ## Using it across different networks
 
@@ -54,7 +58,7 @@ DeskBridge connects PCs directly, without a relay server. When PCs are on differ
 - IPv6
 - Port forwarding on the router (TCP 24850)
 
-You can also put a Tailscale IP or a domain name in **Extra addresses** (추가 주소) in Settings.
+You can also put a Tailscale IP or a domain name in **Address of a PC on another network** (다른 네트워크의 PC 주소) in Settings.
 
 ## Ports
 
@@ -65,6 +69,7 @@ You can also put a Tailscale IP or a domain name in **Extra addresses** (추가 
 
 - **PCs don't show up when searching**: make sure every PC runs the latest version and was allowed through the firewall. Set the network profile to "Private", or turn off AP isolation (wireless isolation) on the router.
 - **The cursor is invisible on the other PC**: Windows hides the cursor on PCs with no mouse attached. While a PC is being controlled, DeskBridge turns on Windows "Mouse Keys" to force the cursor to show, and restores the setting afterwards. Meanwhile the numeric keypad may move the mouse.
+- **A security warning appears on every launch**: exe files downloaded from the internet carry a "came from the internet" mark. DeskBridge removes that mark from its own exe on the first run, so the warning stops after that. Only a digitally signed exe avoids the warning on the very first run.
 
 ## Debug mode
 
@@ -86,6 +91,7 @@ Real problems found during development. Check here if you see a similar symptom.
 | v0.3.3 | The cursor on the other PC races to a screen corner and stops | When the cursor reaches the edge, the app parks it hidden in the middle of the screen, but the mouse move that hit the edge was passed through and put the cursor back on the edge. From then on every move counted as a jump from the middle to the edge (about 960 px). The debug log showed it as jumps of about 1000 px per move | Swallow the move that crosses the edge, and measure movement from the real cursor position |
 | v0.3.4 | On the controlled PC (laptop), opening DeskBridge's Settings and pressing its close (X) button freezes the mouse in place | Pressing a window's close button makes Windows run a "wait until the mouse button is released" loop inside that window's program, and the loop handles mouse messages only. DeskBridge injected incoming mouse input through that same UI thread, so the release that would end the loop could never be injected (deadlock). Other programs' close buttons were fine because their loop runs on their own thread | Inject incoming mouse and keyboard input directly from the network thread instead of the UI thread |
 | v0.3.6 | Moving quickly back and forth between PCs while carrying files sometimes loses the files | Crossing an edge takes a moment to check what is being dragged. (1) Releasing the button during that check sent the release to the wrong PC, so the files were picked up but never dropped. (2) Heading for the edge right after grabbing a file finished the 0.45 s check before Explorer had started its drag | Hold a release made during the check and replay it as a drop on the PC where the cursor lands. Wait up to 0.9 s. Clear the "carrying" state as soon as the files are dropped on another PC |
+| v0.3.8 | After connecting to a Linux PC with NoMachine, the layout shows a smaller resolution than the real one | The resolution was read only once at startup, and NoMachine changes it briefly while connecting | Linux checks the current resolution every second, Windows whenever display settings change; a change is sent to connected PCs |
 
 ## Limitations
 

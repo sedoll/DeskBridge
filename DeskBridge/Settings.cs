@@ -1,39 +1,122 @@
+// Shared look for DeskBridge windows: one family (Malgun Gothic), weight and size for hierarchy, one accent per role.
+static class Ui
+{
+    public static readonly Color Window = Color.FromArgb(0xF5, 0xF6, 0xF8), Panel = Color.White,
+        Ink = Color.FromArgb(0x1D, 0x24, 0x33), Muted = Color.FromArgb(0x69, 0x72, 0x8A), Line = Color.FromArgb(0xDD, 0xE1, 0xE8),
+        Self = Color.FromArgb(0x2B, 0x59, 0xC3), Peer = Color.FromArgb(0x3E, 0x8E, 0x7E), Snap = Color.FromArgb(0xE9, 0xA8, 0x3A),
+        Select = Color.FromArgb(0xE8, 0xEE, 0xFB), Error = Color.FromArgb(0xB4, 0x3A, 0x2F);
+    public const string Family = "Malgun Gothic";
+    // the exe's own icon (deskbridge.ico, embedded by ApplicationIcon)
+    public static readonly Icon AppIcon = Icon.ExtractAssociatedIcon(Environment.ProcessPath) ?? SystemIcons.Application;
+    public static readonly Font Body = new(Family, 9.5f), Heading = new(Family, 10.5f, FontStyle.Bold),
+        Hint = new(Family, 8.75f), Strong = new(Family, 9.5f, FontStyle.Bold);
+
+    public static Label Title(string text) => new() { Text = text, Font = Heading, ForeColor = Ink, AutoSize = true, Margin = new Padding(0, 0, 0, 4) };
+    public static Label Note(string text, int width) =>
+        new() { Text = text, Font = Hint, ForeColor = Muted, AutoSize = true, MaximumSize = new Size(width, 0), Margin = new Padding(0, 3, 0, 0) };
+
+    public static Button Button(string text, bool primary)
+    {
+        var b = new Button
+        {
+            Text = text, AutoSize = true, FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand, Padding = new Padding(10, 3, 10, 3),
+            BackColor = primary ? Self : Panel, ForeColor = primary ? Color.White : Ink, Font = primary ? Strong : Body,
+        };
+        b.FlatAppearance.BorderColor = primary ? Self : Line;
+        b.FlatAppearance.MouseOverBackColor = primary ? ControlPaint.Dark(Self, 0.1f) : Select;
+        return b;
+    }
+
+    public static System.Drawing.Drawing2D.GraphicsPath Round(RectangleF r, float radius)
+    {
+        var p = new System.Drawing.Drawing2D.GraphicsPath();
+        float d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
+        if (d <= 1) { p.AddRectangle(r); return p; }
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+}
+
 // Settings window: paired PCs (add by LAN discovery, remove), password, and drag-to-arrange screen layout. Saves on OK.
 sealed class SettingsForm : Form
 {
     public SettingsForm(Config cfg)
     {
         Text = "DeskBridge 설정";
+        Icon = Ui.AppIcon;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        Font = new Font("Malgun Gothic", 9.5f);
+        Font = Ui.Body;
+        BackColor = Ui.Window;
+        ForeColor = Ui.Ink;
+        int S(int v) => LogicalToDeviceUnits(v);
+        int side = S(330); // right column width
 
         var removed = new List<string>();
-        var peers = new ListBox { Width = 300, Height = 70, FormattingEnabled = true };
+        var peers = new ListBox
+        {
+            Width = side, Height = S(44) * 3 + 2, BorderStyle = BorderStyle.FixedSingle, DrawMode = DrawMode.OwnerDrawFixed,
+            ItemHeight = S(44), IntegralHeight = false, BackColor = Ui.Panel,
+        };
         foreach (var p in cfg.Peers) peers.Items.Add(p);
-        peers.Format += (_, e) => { if (e.ListItem is Peer p) e.Value = $"{(p.Name != "" ? p.Name : "?")}  ({string.Join(", ", p.Addrs.Take(2))})"; };
-        var remove = new Button { Text = "연결 해제", AutoSize = true };
-        var found = new CheckedListBox { Width = 300, Height = 70, CheckOnClick = true };
+        peers.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0) return;
+            var p = (Peer)peers.Items[e.Index];
+            bool sel = (e.State & DrawItemState.Selected) != 0;
+            var g = e.Graphics;
+            using (var bg = new SolidBrush(sel ? Ui.Select : Ui.Panel)) g.FillRectangle(bg, e.Bounds);
+            if (sel) using (var bar = new SolidBrush(Ui.Self)) g.FillRectangle(bar, e.Bounds.X, e.Bounds.Y, S(3), e.Bounds.Height);
+            int x = e.Bounds.X + S(12), h = e.Bounds.Height / 2;
+            TextRenderer.DrawText(g, p.Name != "" ? p.Name : "이름 모름", Ui.Strong, new Rectangle(x, e.Bounds.Y + S(4), e.Bounds.Width - x, h),
+                Ui.Ink, TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g, string.Join(", ", p.Addrs.Take(3)), Ui.Hint, new Rectangle(x, e.Bounds.Y + h + S(1), e.Bounds.Width - x - S(8), h - S(4)),
+                Ui.Muted, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.EndEllipsis);
+        };
+        var empty = Ui.Note("아직 연결된 PC가 없습니다. 아래에서 같은 네트워크의 PC를 찾아 추가하세요.", side);
+        var peersTitle = Ui.Title("");
+        void Count()
+        {
+            peersTitle.Text = $"연결된 PC ({peers.Items.Count}/{Config.MaxPeers})";
+            empty.Visible = peers.Items.Count == 0;
+        }
+        Count();
+        var remove = Ui.Button("연결 해제", false);
+        remove.Enabled = false;
+        peers.SelectedIndexChanged += (_, _) => remove.Enabled = peers.SelectedItem is Peer;
+
+        var search = Ui.Button("같은 네트워크에서 찾기", false);
+        var found = new CheckedListBox { Width = side, Height = S(64), CheckOnClick = true, BorderStyle = BorderStyle.FixedSingle, Visible = false };
         found.Format += (_, e) => { if (e.ListItem is Discovery.Found f) e.Value = $"{f.Name}  ({f.Addr})"; };
-        var search = new Button { Text = "같은 네트워크에서 찾기", AutoSize = true };
-        var manual = new TextBox { Text = cfg.Peer, Width = 300, PlaceholderText = "선택: Tailscale IP / 도메인, 쉼표로 여러 개" };
-        var port = new NumericUpDown { Minimum = 1, Maximum = 65535, Value = Math.Clamp(cfg.Port, 1, 65535), Width = 100 };
-        var key = new TextBox { Text = cfg.Key, Width = 300, UseSystemPasswordChar = true };
-        var showKey = new CheckBox { Text = "보기", AutoSize = true };
+        var searchNote = Ui.Note("", side);
+        searchNote.Visible = false;
+        var manual = new TextBox { Text = cfg.Peer, Width = side, PlaceholderText = "Tailscale IP나 도메인, 쉼표로 여러 개" };
+
+        var key = new TextBox { Text = cfg.Key, Width = side - S(70), UseSystemPasswordChar = true };
+        var showKey = new CheckBox { Text = "보기", AutoSize = true, Margin = new Padding(S(8), S(4), 0, 0) };
         showKey.CheckedChanged += (_, _) => key.UseSystemPasswordChar = !showKey.Checked;
+        var port = new NumericUpDown { Minimum = 1, Maximum = 65535, Value = Math.Clamp(cfg.Port, 1, 65535), Width = S(90) };
+
         var vs = SystemInformation.VirtualScreen;
         var me = cfg.Me ?? new Screen(cfg.DeviceId, Environment.MachineName, 0, 0, vs.Width, vs.Height);
         var layout = new LayoutBox
         {
             SelfId = cfg.DeviceId,
             Screens = cfg.Screens.Count > 0 ? [.. cfg.Screens.Select(s => s.Id == me.Id ? s with { W = vs.Width, H = vs.Height } : s)] : [me],
-            Size = new Size(460, 260),
+            Size = new Size(S(560), S(440)),
+            Font = Ui.Strong,
+            Margin = new Padding(0, S(8), 0, 0),
         };
-        var ok = new Button { Text = "저장", AutoSize = true };
-        var cancel = new Button { Text = "취소", AutoSize = true, DialogResult = DialogResult.Cancel };
+        var ok = Ui.Button("저장", true);
+        var cancel = Ui.Button("취소", false);
+        cancel.DialogResult = DialogResult.Cancel;
 
         remove.Click += (_, _) =>
         {
@@ -41,52 +124,73 @@ sealed class SettingsForm : Form
             removed.Add(p.Id);
             peers.Items.Remove(p);
             layout.Remove(p.Id);
+            Count();
         };
         search.Click += async (_, _) =>
         {
             search.Enabled = false;
             search.Text = "찾는 중...";
+            searchNote.Visible = false;
             var list = await Task.Run(() => Discovery.Find((int)port.Value, cfg.DeviceId, 1500));
             found.Items.Clear();
             foreach (var f in list.Where(f => !peers.Items.OfType<Peer>().Any(p => p.Id == f.Id))) found.Items.Add(f, true);
-            if (found.Items.Count == 0)
-                MessageBox.Show(this, "새로 찾은 PC가 없습니다. 상대 PC에서 DeskBridge가 실행 중인지, 같은 네트워크(공유기)인지, 방화벽에서 허용됐는지 확인하세요.", "DeskBridge");
+            found.Visible = found.Items.Count > 0;
+            searchNote.Text = found.Items.Count > 0
+                ? "추가할 PC를 체크하고 저장하세요."
+                : "새로 찾은 PC가 없습니다. 상대 PC에서 DeskBridge가 실행 중인지, 같은 공유기에 있는지, 방화벽에서 허용됐는지 확인하세요.";
+            searchNote.ForeColor = found.Items.Count > 0 ? Ui.Muted : Ui.Error;
+            searchNote.Visible = true;
             search.Text = "같은 네트워크에서 찾기";
             search.Enabled = true;
         };
 
-        var t = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Padding = new Padding(14), Dock = DockStyle.Fill };
-        void Row(string label, Control c)
+        FlowLayoutPanel Stack(int top, params Control[] cs)
         {
-            t.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left | AnchorStyles.Top, Margin = new Padding(3, 8, 12, 3) });
-            t.Controls.Add(c);
-        }
-        void Span(Control c) { t.Controls.Add(c); t.SetColumnSpan(c, 2); }
-        Control Flow(params Control[] cs)
-        {
-            var p = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0) };
+            var p = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Margin = new Padding(0, top, 0, 0) };
             p.Controls.AddRange(cs);
             return p;
         }
-        Row($"연결된 PC (최대 {Config.MaxPeers}대)", Flow(peers, remove));
-        Row("새로 추가", Flow(found, search));
-        Row("추가 주소", manual);
-        Row("비밀번호", Flow(key, showKey));
-        Row("포트", port);
-        Span(new Label { Text = "화면 배치 (화면을 끌어서 실제 모니터 위치에 맞추세요)", AutoSize = true, Margin = new Padding(3, 12, 3, 3) });
-        Span(layout);
-        Span(new Label
+        FlowLayoutPanel Line(params Control[] cs)
         {
-            Text = "처음 연결은 같은 네트워크에서 '찾기'로 고르세요. 비밀번호는 모든 PC가 같아야 합니다.\n" +
-                   "한 PC가 여러 PC와 연결되면 나머지 PC끼리도 자동으로 연결됩니다.\n" +
-                   "연결된 뒤에는 주소를 기억해 두었다가 네트워크가 바뀌어도 자동으로 다시 연결합니다.\n" +
-                   "다른 네트워크끼리는 Tailscale 같은 VPN, IPv6, 포트포워딩 중 하나로 서로 닿을 수 있어야 합니다.",
-            AutoSize = true, ForeColor = SystemColors.GrayText, Margin = new Padding(3, 10, 3, 6)
-        });
-        var buttons = Flow(ok, cancel);
-        buttons.Anchor = AnchorStyles.Right;
-        Span(buttons);
-        Controls.Add(t);
+            var p = new FlowLayoutPanel { WrapContents = false, AutoSize = true, Margin = new Padding(0, S(6), 0, 0) };
+            p.Controls.AddRange(cs);
+            return p;
+        }
+        Label Field(string text) => new() { Text = text, AutoSize = true, ForeColor = Ui.Muted, Margin = new Padding(0, S(10), 0, S(2)) };
+
+        var left = Stack(0,
+            Ui.Title("화면 배치"),
+            Ui.Note("화면을 끌어서 실제 모니터 위치에 맞추세요. 바꾼 배치는 연결된 모든 PC에 적용됩니다.", S(560)),
+            layout);
+        var right = Stack(0,
+            peersTitle, peers, empty, Line(remove),
+            Stack(S(22), Ui.Title("PC 추가"), Line(search), found, searchNote,
+                Field("다른 네트워크의 PC 주소"), manual,
+                Ui.Note("같은 네트워크에서 한 번 연결하면 주소를 기억합니다. 이 칸은 다른 네트워크에서 처음 연결할 때만 필요합니다.", side)),
+            Stack(S(22), Ui.Title("비밀번호"), Line(key, showKey),
+                Ui.Note("모든 PC에 같은 비밀번호를 넣으세요 (8자 이상).", side),
+                Line(new Label { Text = "포트", AutoSize = true, ForeColor = Ui.Muted, Margin = new Padding(0, S(4), S(8), 0) }, port)));
+        foreach (Control c in right.Controls) c.Margin = c.Margin with { Left = 0 };
+        right.Margin = new Padding(S(28), 0, 0, 0);
+
+        var body = new FlowLayoutPanel { WrapContents = false, AutoSize = true, Padding = new Padding(S(24), S(20), S(24), S(20)), Margin = new Padding(0) };
+        body.Controls.AddRange([left, right]);
+
+        var bar = new Panel { Dock = DockStyle.Bottom, Height = S(56), BackColor = Ui.Panel };
+        bar.Paint += (_, e) => { using var pen = new Pen(Ui.Line); e.Graphics.DrawLine(pen, 0, 0, bar.Width, 0); };
+        var buttons = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Dock = DockStyle.Right, WrapContents = false };
+        buttons.Controls.AddRange([ok, cancel]);
+        bar.Padding = new Padding(S(18), S(10), S(18), 0);
+        bar.Controls.Add(buttons);
+
+        var root = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill, Margin = new Padding(0) };
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, S(56)));
+        root.Controls.Add(body, 0, 0);
+        root.Controls.Add(bar, 0, 1);
+        bar.Dock = DockStyle.Fill;
+        bar.Margin = new Padding(0);
+        Controls.Add(root);
         AcceptButton = ok;
         CancelButton = cancel;
 
@@ -130,7 +234,7 @@ sealed class LayoutBox : Control
     Point grab, dragPos;
     RectangleF view; // frozen while dragging so the picture doesn't jump
 
-    public LayoutBox() { DoubleBuffered = true; Cursor = Cursors.Hand; }
+    public LayoutBox() { DoubleBuffered = true; }
 
     public void Remove(string id)
     {
@@ -178,7 +282,12 @@ sealed class LayoutBox : Control
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
-        if (drag < 0) return;
+        if (drag < 0)
+        {
+            var h = ToWorld(e.Location);
+            Cursor = Screens.Count > 1 && Screens.Any(s => s.Contains(h.X, h.Y)) ? Cursors.SizeAll : Cursors.Default;
+            return;
+        }
         var w = ToWorld(e.Location);
         dragPos = new Point(w.X - grab.X, w.Y - grab.Y);
         Invalidate();
@@ -228,26 +337,54 @@ sealed class LayoutBox : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        g.Clear(SystemColors.ControlLight);
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        // the desk mat: a quiet dot grid the screens sit on
+        g.Clear(Color.FromArgb(0xE7, 0xEA, 0xEF));
+        int step = LogicalToDeviceUnits(16), dot = Math.Max(1, LogicalToDeviceUnits(2));
+        using (var dots = new SolidBrush(Color.FromArgb(0xC9, 0xCF, 0xD9)))
+            for (int y = step / 2; y < Height; y += step)
+                for (int x = step / 2; x < Width; x += step) g.FillRectangle(dots, x, y, dot, dot);
+        using (var border = new Pen(Ui.Line)) g.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
         if (Screens.Count == 0) return;
+        float radius = LogicalToDeviceUnits(7);
+        if (drag >= 0 && Snap(drag, dragPos) is Point at) // where the screen will land on release
+        {
+            var ghost = ToScreen(new Rectangle(at, new Size(Screens[drag].W, Screens[drag].H)));
+            ghost.Inflate(-1, -1);
+            using var pen = new Pen(Ui.Snap, LogicalToDeviceUnits(2)) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash };
+            using var path = Ui.Round(ghost, radius);
+            g.DrawPath(pen, path);
+        }
         for (int i = 0; i < Screens.Count; i++)
         {
             var s = Screens[i];
             var r = ToScreen(Rect(i));
-            using var b = new SolidBrush(s.Id == SelfId ? Color.SteelBlue : Color.SeaGreen);
-            g.FillRectangle(b, r);
-            g.DrawRectangle(SystemPens.ControlDarkDark, r.X, r.Y, r.Width, r.Height);
-            var label = $"{(s.Id == SelfId ? "이 PC" : s.Name)}\n{s.W}×{s.H}";
-            var box = Rectangle.Round(r);
-            var f = Font;
-            // shrink the text until a long PC name fits the tile instead of being cut off on both sides
-            while (f.Size > 6 && TextRenderer.MeasureText(g, label, f).Width > box.Width - 4)
+            r.Inflate(-1.5f, -1.5f); // a hairline gap so touching screens still read as separate monitors
+            var fill = s.Id == SelfId ? Ui.Self : Ui.Peer;
+            using (var path = Ui.Round(r, radius))
             {
-                var smaller = new Font(Font.FontFamily, f.Size - 0.5f);
+                using var b = new SolidBrush(i == drag ? Color.FromArgb(215, fill) : fill);
+                g.FillPath(b, path);
+                using var rim = new Pen(ControlPaint.Light(fill, 0.35f));
+                g.DrawPath(rim, path);
+            }
+            var box = Rectangle.Round(r);
+            box.Inflate(-LogicalToDeviceUnits(6), 0);
+            string name = s.Id == SelfId ? "이 PC" : s.Name, res = $"{s.W} × {s.H}";
+            var f = Font;
+            // shrink a long PC name until it fits the tile instead of being cut off on both sides
+            while (f.Size > 6.5f && TextRenderer.MeasureText(g, name, f).Width > box.Width)
+            {
+                var smaller = new Font(Font.FontFamily, f.Size - 0.5f, Font.Style);
                 if (f != Font) f.Dispose();
                 f = smaller;
             }
-            TextRenderer.DrawText(g, label, f, box, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            using var small = new Font(Ui.Family, Math.Max(6.5f, f.Size - 1.5f));
+            int nh = TextRenderer.MeasureText(g, name, f).Height, rh = TextRenderer.MeasureText(g, res, small).Height;
+            int top = box.Y + (box.Height - nh - rh) / 2;
+            var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+            TextRenderer.DrawText(g, name, f, new Rectangle(box.X, top, box.Width, nh), Color.White, flags);
+            TextRenderer.DrawText(g, res, small, new Rectangle(box.X, top + nh, box.Width, rh), Color.FromArgb(225, 236, 244), flags);
             if (f != Font) f.Dispose();
         }
     }
@@ -259,6 +396,7 @@ sealed class DebugForm : Form
     public DebugForm(Func<string> status)
     {
         Text = "DeskBridge 디버그";
+        Icon = Ui.AppIcon;
         Size = new Size(900, 600);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Malgun Gothic", 9f);

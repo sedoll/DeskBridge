@@ -12,6 +12,34 @@ static class Program
     static int Main(string[] args)
     {
         if (args.Length > 0 && args[0] == "--selftest") return SelfTest.Run();
+        Unblock();
+        // one DeskBridge per user session: a second launch just opens the running one's settings.
+        // After saving settings the app restarts itself (--restarted) and waits for the old process to let go.
+        using var single = new Mutex(false, @"Local\DeskBridge-instance");
+        bool owned;
+        try { owned = single.WaitOne(args.Contains("--restarted") ? 15000 : 0); }
+        catch (AbandonedMutexException) { owned = true; } // previous run crashed
+        if (!owned)
+        {
+            AllowSetForegroundWindow(-1); // let the running copy bring its settings window to the front
+            try { using var show = EventWaitHandle.OpenExisting(App.ShowEvent); show.Set(); } catch (WaitHandleCannotBeOpenedException) { }
+            return 0;
+        }
+        try { return Run(args); }
+        finally { single.ReleaseMutex(); }
+    }
+
+    // Downloaded files carry a "from the internet" mark that makes Windows show a security warning on every launch.
+    // Removing the mark from our own exe stops that after the first run (the warning on that first run needs a signed exe).
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int processId);
+
+    static void Unblock()
+    {
+        try { File.Delete(Environment.ProcessPath + ":Zone.Identifier"); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { }
+    }
+
+    static int Run(string[] args)
+    {
         ApplicationConfiguration.Initialize();
         ShowCursors(); // undo hidden cursors in case a previous run crashed while controlling another PC
         var cfg = Config.Load();
@@ -188,11 +216,13 @@ sealed class App : Form
         menu.Items.Add("설정", null, (_, _) => OpenSettings());
         menu.Items.Add("디버그 창", null, (_, _) => ShowDebug());
         menu.Items.Add("종료", null, (_, _) => Close());
-        tray = new NotifyIcon { Icon = SystemIcons.Application, Visible = true, ContextMenuStrip = menu, Text = "DeskBridge" };
+        tray = new NotifyIcon { Icon = Ui.AppIcon, Visible = true, ContextMenuStrip = menu, Text = "DeskBridge" };
         tray.DoubleClick += (_, _) => OpenSettings();
     }
 
     bool settingsOpen;
+    public const string ShowEvent = @"Local\DeskBridge-show";
+    readonly EventWaitHandle showRequest = new(false, EventResetMode.AutoReset, ShowEvent);
     DebugForm debug;
 
     public void ShowDebug()
@@ -217,7 +247,11 @@ sealed class App : Form
         using var f = new SettingsForm(Config.Load());
         bool saved = f.ShowDialog() == DialogResult.OK;
         settingsOpen = false;
-        if (saved) Application.Restart(); // simplest way to apply new connection settings
+        if (!saved) return;
+        // simplest way to apply new connection settings: start again, keeping --debug
+        var again = Environment.GetCommandLineArgs().Skip(1).Where(a => a != "--restarted").Append("--restarted");
+        System.Diagnostics.Process.Start(Environment.ProcessPath, again);
+        Application.Exit();
     }
 
     protected override void SetVisibleCore(bool value)
@@ -249,6 +283,7 @@ sealed class App : Form
         badgeTimer.Start();
         Log.Write($"start {Environment.MachineName} id {cfg.DeviceId[..8]} screen {vs} config {Config.FilePath}");
         if (Environment.GetCommandLineArgs().Contains("--debug")) { Log.Verbose = true; ShowDebug(); }
+        new Thread(() => { while (showRequest.WaitOne()) BeginInvoke(OpenSettings); }) { IsBackground = true, Name = "show" }.Start();
     }
 
     void UpdateScreen()
