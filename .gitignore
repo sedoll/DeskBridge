@@ -1,0 +1,7 @@
+bin/
+obj/
+DeskBridge-release*/
+deskbridge.json
+selftest.log
+*.user
+.vs/
