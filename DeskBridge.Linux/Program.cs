@@ -12,13 +12,14 @@ static class Program
     static int Main(string[] args)
     {
         if (args is ["--selftest"]) return SelfTest.Run();
+        if (args.Contains("--debug")) Log.Verbose = Log.Echo = true; // every event and mouse move, printed here and logged
         var cfg = Config.Load();
         Discovery.StartResponder(cfg);
         var dpy = XOpenDisplay(null);
         if (dpy == 0) { Console.Error.WriteLine("X 디스플레이를 열 수 없습니다. Xorg 세션에서 실행하세요 (Wayland는 지원하지 않습니다)."); return 1; }
         int s = XDefaultScreen(dpy);
         cfg.EnsureScreen(cfg.DeviceId, Environment.MachineName, XDisplayWidth(dpy, s), XDisplayHeight(dpy, s));
-        if (args is ["setup"] || cfg.Validate() != null) Setup.Run(cfg);
+        if (args.Contains("setup") || cfg.Validate() != null) Setup.Run(cfg);
         if (cfg.Validate() is string err) { Console.Error.WriteLine(err); return 1; }
         cfg.Save();
         new LinuxApp(cfg, dpy).Run();
@@ -245,6 +246,7 @@ sealed class LinuxApp
         if (u.Id == cfg.DeviceId) { BackToLocal(x - u.X, y - u.Y); return; }
         if (l == null) { BackToLocal(cx, cy); return; }
         target = u;
+        Log.Write($"control -> {u.Name} at ({x - u.X},{y - u.Y}) of {u.W}x{u.H}");
         l.Send(Msg.Enter, Bytes(wr => { wr.Write(x - u.X); wr.Write(y - u.Y); wr.Write(""); }));
     }
 
@@ -298,12 +300,15 @@ sealed class LinuxApp
                     controller = from;
                     mode = Mode.Controlled;
                     XTestFakeMotionEvent(dpy, -1, x, y, 0);
+                    Log.Write($"enter from {from[..Math.Min(8, from.Length)]}: ({x},{y}) on {w}x{h}");
                     break;
                 }
             case Msg.Move:
                 {
                     int x = r.ReadInt32(), y = r.ReadInt32();
-                    if (fromController) XTestFakeMotionEvent(dpy, -1, Math.Clamp(x, 0, w - 1), Math.Clamp(y, 0, h - 1), 0);
+                    if (!fromController) break;
+                    XTestFakeMotionEvent(dpy, -1, Math.Clamp(x, 0, w - 1), Math.Clamp(y, 0, h - 1), 0);
+                    if (Log.Verbose) Log.Write($"move to ({x},{y})");
                     break;
                 }
             case Msg.Button:

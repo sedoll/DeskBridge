@@ -29,16 +29,26 @@ sealed class Config
     public List<Screen> Screens { get; set; } = [];
     public long LayoutStamp { get; set; }                  // newer layout wins when PCs disagree
 
-    public static string FilePath => Path.Combine(AppContext.BaseDirectory, "deskbridge.json");
+    // One config per user, not per exe copy: every copy of the exe used to get its own id and show up as another PC.
+    public static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DeskBridge");
+    public static string FilePath => Path.Combine(Dir, "deskbridge.json");
     static readonly object gate = new();
 
     // Missing or unreadable file -> defaults (the settings window then opens because Validate fails).
     public static Config Load()
     {
         Config c;
+        try
+        {
+            Directory.CreateDirectory(Dir);
+            var legacy = Path.Combine(AppContext.BaseDirectory, "deskbridge.json"); // where older versions kept it
+            if (!File.Exists(FilePath) && File.Exists(legacy)) File.Copy(legacy, FilePath);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         try { c = JsonSerializer.Deserialize<Config>(File.ReadAllText(FilePath)) ?? new Config(); }
         catch (Exception e) when (e is IOException or JsonException) { c = new Config(); }
         (c.Peers, c.Forgotten, c.Screens) = (c.Peers ?? [], c.Forgotten ?? [], c.Screens ?? []);
+        foreach (var p in c.Peers.Where(p => p.Name == Environment.MachineName).ToList()) c.RemovePeer(p.Id); // old copies of this PC
         if (string.IsNullOrEmpty(c.DeviceId))
         {
             c.DeviceId = Guid.NewGuid().ToString("N");
@@ -89,24 +99,34 @@ sealed class Config
     }
 }
 
-// Small diagnostic log next to the config (deskbridge.log), so cross-PC problems can be traced after the fact.
+// Diagnostic log next to the config (deskbridge.log). Written by a background thread, because it is also called
+// from inside the mouse hook, which must never wait on the disk.
 static class Log
 {
-    static readonly object gate = new();
-    static string FilePath => Path.Combine(AppContext.BaseDirectory, "deskbridge.log");
+    public static string FilePath => Path.Combine(Config.Dir, "deskbridge.log");
+    public static volatile bool Verbose; // every mouse move too (debug window / --debug)
+    public static bool Echo { get; set; } // also print to the console (Linux --debug)
+    static readonly BlockingCollection<string> queue = new(4096);
+
+    static Log() => new Thread(() =>
+    {
+        foreach (var line in queue.GetConsumingEnumerable())
+        {
+            try
+            {
+                var f = new FileInfo(FilePath);
+                if (f.Exists && f.Length > 2 << 20) f.Delete(); // keep it small
+                File.AppendAllText(FilePath, line + Environment.NewLine);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }) { IsBackground = true, Name = "log" }.Start();
 
     public static void Write(string s)
     {
-        try
-        {
-            lock (gate)
-            {
-                var f = new FileInfo(FilePath);
-                if (f.Exists && f.Length > 1 << 20) f.Delete(); // keep it small
-                File.AppendAllText(FilePath, $"{DateTime.Now:HH:mm:ss.fff} {s}{Environment.NewLine}");
-            }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        var line = $"{DateTime.Now:HH:mm:ss.fff} {s}";
+        if (Echo) Console.WriteLine(line);
+        queue.TryAdd(line); // full queue: drop the line
     }
 }
 
@@ -410,6 +430,9 @@ sealed class Net
         var i = JsonSerializer.Deserialize<Info>(b);
         if (i.Proto != ProtoVersion) { Notify("다른 PC의 DeskBridge 버전이 다릅니다. 모든 PC를 업데이트하세요."); return null; }
         if (string.IsNullOrEmpty(i.Id) || i.Id == cfg.DeviceId) return null;
+        // one PC = one id: a copy of DeskBridge with its own old config got another id. Same machine name = same PC.
+        // shortcut: two PCs with the same machine name would replace each other; rename one if that ever happens.
+        lock (cfg) foreach (var old in cfg.Peers.Where(p => p.Id != i.Id && p.Name == i.Name).ToList()) cfg.RemovePeer(old.Id);
         bool known = cfg.Peers.Any(p => p.Id == i.Id);
         if (!known && cfg.Peers.Count >= Config.MaxPeers) { Notify($"PC는 최대 {Config.MaxPeers + 1}대까지 연결할 수 있습니다."); return null; }
         if (paused || !links.TryAdd(i.Id, l)) return null; // already linked the other way round (or user disconnected)
@@ -419,7 +442,8 @@ sealed class Net
             cfg.AddPeer(i.Id, i.Name ?? "", new[] { l.RemoteAddress.ToString() }.Concat(i.Addrs ?? []));
             // introductions: PCs this peer is paired with become our peers too
             foreach (var p in i.Peers ?? [])
-                if (p.Id != cfg.DeviceId && !cfg.Forgotten.Contains(p.Id) && (cfg.Peers.Any(q => q.Id == p.Id) || cfg.Peers.Count < Config.MaxPeers))
+                if (p.Id != cfg.DeviceId && p.Name != Environment.MachineName && p.Name != i.Name && !cfg.Forgotten.Contains(p.Id)
+                    && !cfg.Peers.Any(q => q.Name == p.Name && q.Id != p.Id) && (cfg.Peers.Any(q => q.Id == p.Id) || cfg.Peers.Count < Config.MaxPeers))
                     cfg.AddPeer(p.Id, p.Name, p.Addrs);
             // the newer layout wins; on a tie (fresh pairing) the PC with the smaller id decides
             if (i.Screens is { Count: > 0 } && (i.Stamp > cfg.LayoutStamp || (i.Stamp == cfg.LayoutStamp && string.CompareOrdinal(cfg.DeviceId, i.Id) > 0)))

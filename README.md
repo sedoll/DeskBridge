@@ -62,6 +62,13 @@ DeskBridge는 중계 서버 없이 PC끼리 직접 연결합니다. 서로 다�
 - **찾기에서 PC가 안 보임**: 모든 PC가 최신 버전인지, 방화벽 허용을 했는지 확인하세요. 네트워크 프로필을 "개인"으로 바꾸거나 공유기의 AP 격리(무선 격리)를 끄세요.
 - **다른 PC에서 마우스 커서가 안 보임**: 마우스가 연결되지 않은 PC는 Windows가 커서를 숨깁니다. DeskBridge는 제어받는 동안 자동으로 '마우스 키'를 켜서 커서를 보이게 하고, 돌아오면 원래대로 되돌립니다. 이 동안 숫자 키패드가 마우스 이동으로 동작할 수 있습니다.
 
+## 디버그 모드
+
+- Windows: 트레이 메뉴 **디버그 창**, 또는 `DeskBridge-debug.bat`(= `DeskBridge.exe --debug`)으로 실행하세요.
+  이 PC의 상태(모드, 커서 위치, 연결, 화면 배치)와 로그가 실시간으로 보입니다. **모든 마우스 이동 기록**을 켜면 이동 하나하나가 기록됩니다.
+- Linux: `./deskbridge --debug` — 같은 내용을 터미널에 출력합니다.
+- 설정과 로그 위치: Windows `%APPDATA%\DeskBridge\`, Linux `~/.config/DeskBridge/` (`deskbridge.json`, `deskbridge.log`)
+
 ## 제한 사항
 
 - 마우스 옆 버튼(앞/뒤), Ctrl+Alt+Del, 관리자 권한 창에 대한 입력은 전달되지 않습니다.

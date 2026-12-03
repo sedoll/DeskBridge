@@ -243,3 +243,48 @@ sealed class LayoutBox : Control
         }
     }
 }
+
+// Debug window: live state of this PC plus the log file as it grows. "모든 마우스 이동 기록" turns on verbose logging.
+sealed class DebugForm : Form
+{
+    public DebugForm(Func<string> status)
+    {
+        Text = "DeskBridge 디버그";
+        Size = new Size(900, 600);
+        StartPosition = FormStartPosition.CenterScreen;
+        Font = new Font("Malgun Gothic", 9f);
+        var state = new TextBox { Multiline = true, ReadOnly = true, Dock = DockStyle.Top, Height = 78, Font = new Font("Consolas", 9f) };
+        var log = new TextBox { Multiline = true, ReadOnly = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Both, WordWrap = false, Font = new Font("Consolas", 9f) };
+        var verbose = new CheckBox { Text = "모든 마우스 이동 기록", AutoSize = true, Checked = Log.Verbose };
+        verbose.CheckedChanged += (_, _) => Log.Verbose = verbose.Checked;
+        var copy = new Button { Text = "로그 복사", AutoSize = true };
+        copy.Click += (_, _) => { if (log.TextLength > 0) Clipboard.SetText(log.Text); };
+        var folder = new Button { Text = "로그 폴더 열기", AutoSize = true };
+        folder.Click += (_, _) => System.Diagnostics.Process.Start("explorer.exe", Config.Dir);
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true };
+        bar.Controls.AddRange([verbose, copy, folder]);
+        Controls.Add(log);
+        Controls.Add(state);
+        Controls.Add(bar);
+
+        long read = 0;
+        var timer = new System.Windows.Forms.Timer { Interval = 300 };
+        timer.Tick += (_, _) =>
+        {
+            state.Text = status();
+            try
+            {
+                using var fs = new FileStream(Log.FilePath, FileMode.OpenOrCreate, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (fs.Length < read) { read = 0; log.Clear(); } // log was rotated
+                if (fs.Length == read) return;
+                fs.Seek(read = Math.Max(read, fs.Length - (256 << 10)), SeekOrigin.Begin); // first open: last 256 KB
+                var text = new StreamReader(fs).ReadToEnd();
+                read = fs.Length;
+                log.AppendText(text.Replace("\r\n", "\n").Replace("\n", "\r\n"));
+            }
+            catch (IOException) { }
+        };
+        timer.Start();
+        FormClosed += (_, _) => timer.Dispose();
+    }
+}

@@ -125,12 +125,29 @@ sealed class App : Form
         };
         menu.Items.Add(toggle);
         menu.Items.Add("설정", null, (_, _) => OpenSettings());
+        menu.Items.Add("디버그 창", null, (_, _) => ShowDebug());
         menu.Items.Add("종료", null, (_, _) => Close());
         tray = new NotifyIcon { Icon = SystemIcons.Application, Visible = true, ContextMenuStrip = menu, Text = "DeskBridge" };
         tray.DoubleClick += (_, _) => OpenSettings();
     }
 
     bool settingsOpen;
+    DebugForm debug;
+
+    public void ShowDebug()
+    {
+        if (debug == null || debug.IsDisposed) debug = new DebugForm(DebugStatus);
+        debug.Show();
+        debug.Activate();
+    }
+
+    string PeerName(string id) => id == null ? "-" : cfg.Peers.Find(p => p.Id == id)?.Name ?? id[..Math.Min(8, id.Length)];
+
+    string DebugStatus() =>
+        $"모드: {mode}   커서: {Cursor.Position}   이 화면: {vs}\r\n" +
+        $"조종 대상: {target?.Name ?? "-"} ({wx},{wy})   나를 조종하는 PC: {PeerName(controller)}   파일 보유: {PeerName(holder)}\r\n" +
+        $"연결: {string.Join(", ", cfg.Peers.Select(p => p.Name + (net.Connected(p.Id) ? " ●" : " ○")))}\r\n" +
+        $"배치: {string.Join("  ", cfg.Screens.Select(s => $"{s.Name}@{s.X},{s.Y} {s.W}x{s.H}"))}";
 
     void OpenSettings()
     {
@@ -158,6 +175,8 @@ sealed class App : Form
         mouseHook = SetWindowsHookEx(WH_MOUSE_LL, mouseProc, mod, 0);
         keyHook = SetWindowsHookEx(WH_KEYBOARD_LL, keyProc, mod, 0);
         net.Start();
+        Log.Write($"start {Environment.MachineName} id {cfg.DeviceId[..8]} screen {vs} config {Config.FilePath}");
+        if (Environment.GetCommandLineArgs().Contains("--debug")) { Log.Verbose = true; ShowDebug(); }
     }
 
     void UpdateScreen()
@@ -229,10 +248,10 @@ sealed class App : Form
                     controller = from;
                     mode = Mode.Controlled;
                     (rx, ry) = (vs.Left + x, vs.Top + y);
-                    MoveAbs(rx, ry, vs);
+                    var err = MoveAbs(rx, ry, vs);
                     ForceCursorVisible();
                     movesLogged = 0;
-                    Log.Write($"enter from {from}: ({x},{y}) screen {vs} -> cursor {Cursor.Position}");
+                    Log.Write($"enter from {PeerName(from)}: ({x},{y}) on screen {vs} -> cursor {Cursor.Position}" + (err != null ? " FAILED " + err : ""));
                     break;
                 }
             case Msg.Move:
@@ -240,8 +259,11 @@ sealed class App : Form
                     int x = r.ReadInt32(), y = r.ReadInt32();
                     if (!fromController || capturing) break;
                     (rx, ry) = (vs.Left + x, vs.Top + y);
-                    MoveAbs(rx, ry, vs);
-                    if (movesLogged++ < 5) Log.Write($"move to ({rx},{ry}) -> cursor {Cursor.Position}"); // requested vs actual
+                    var err = MoveAbs(rx, ry, vs);
+                    // requested vs actual position: the first few after each entry, failures, or everything in verbose mode
+                    if (Log.Verbose || movesLogged < 5 || (err != null && movesLogged < 30))
+                        Log.Write($"move to ({rx},{ry}) -> cursor {Cursor.Position}" + (err != null ? " FAILED " + err : ""));
+                    movesLogged++;
                     break;
                 }
             case Msg.Button:
@@ -447,6 +469,7 @@ sealed class App : Form
         {
             (wx, wy) = (nx, ny);
             net.Get(u.Id)?.Send(Msg.Move, Bytes(w => { w.Write(nx - u.X); w.Write(ny - u.Y); }));
+            if (Log.Verbose) Log.Write($"send move {u.Name} ({nx - u.X},{ny - u.Y}) delta ({dx},{dy})");
             return;
         }
         if (remoteLeftDown && holder == null) // a drag started on the target: ask it what is being dragged first

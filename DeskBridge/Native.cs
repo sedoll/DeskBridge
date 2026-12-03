@@ -16,7 +16,7 @@ static class Native
     [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
@@ -31,19 +31,22 @@ static class Native
     [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr extra; }
     [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr extra; }
 
-    static void Mouse(int dx, int dy, uint data, uint flags) =>
+    static uint Mouse(int dx, int dy, uint data, uint flags) =>
         SendInput(1, [new INPUT { type = 0, u = new InputUnion { mi = new MOUSEINPUT { dx = dx, dy = dy, mouseData = data, dwFlags = flags } } }], Marshal.SizeOf<INPUT>());
 
     // Absolute move over the whole virtual desktop (all monitors).
     // SetCursorPos moves the pointer even when SendInput's absolute move is ignored (seen on laptops whose pointer is a
     // touchpad/touchscreen); SendInput still follows so apps get real mouse-move input (hover, drag and drop).
-    public static void MoveAbs(int x, int y, Rectangle vs)
+    // null when both worked, else what failed (SendInput is refused e.g. while an admin window has focus).
+    public static string MoveAbs(int x, int y, Rectangle vs)
     {
-        SetCursorPos(x, y);
-        MoveAbsInput(x, y, vs);
+        bool set = SetCursorPos(x, y);
+        int setErr = Marshal.GetLastWin32Error();
+        uint sent = MoveAbsInput(x, y, vs);
+        return set && sent == 1 ? null : $"SetCursorPos={set}(err {setErr}) SendInput={sent}(err {Marshal.GetLastWin32Error()})";
     }
 
-    static void MoveAbsInput(int x, int y, Rectangle vs) =>
+    static uint MoveAbsInput(int x, int y, Rectangle vs) =>
         Mouse((int)((x - vs.Left) * 65535L / Math.Max(1, vs.Width - 1)), (int)((y - vs.Top) * 65535L / Math.Max(1, vs.Height - 1)), 0, 0x0001 | 0x8000 | 0x4000);
 
     // btn: 0 left, 1 right, 2 middle
