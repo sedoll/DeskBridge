@@ -370,7 +370,9 @@ sealed class App : Form
             switch (msg)
             {
                 case WM_MOUSEMOVE:
-                    int dx = pt.X - center.X, dy = pt.Y - center.Y;
+                    // delta from where the (parked, hidden) cursor really is, not from where we meant to park it
+                    var cur = Cursor.Position;
+                    int dx = pt.X - cur.X, dy = pt.Y - cur.Y;
                     if ((dx != 0 || dy != 0) && !capturing) MoveVirtual(dx, dy);
                     break;
                 case WM_LBUTTONDOWN: case WM_LBUTTONUP:
@@ -391,7 +393,10 @@ sealed class App : Form
         {
             if (msg == WM_MOUSEMOVE && !capturing && cfg.Me is Screen me
                 && World.Exit(cfg.Screens, me, pt.X - vs.Left, pt.Y - vs.Top, Usable) is { } exit)
+            {
                 StartSwitchOut(pt, exit.s, exit.x, exit.y);
+                return true; // swallow it: passed on, this move would put the cursor back on the edge after we park it
+            }
             if (msg == WM_LBUTTONUP && holder != null) { var hd = holder; holder = null; RequestDrop(pt, hd); }
         }
         return false;
