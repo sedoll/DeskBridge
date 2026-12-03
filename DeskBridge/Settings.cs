@@ -12,7 +12,7 @@ sealed class SettingsForm : Form
         Font = new Font("Malgun Gothic", 9.5f);
 
         var removed = new List<string>();
-        var peers = new ListBox { Width = 300, Height = 70 };
+        var peers = new ListBox { Width = 300, Height = 70, FormattingEnabled = true };
         foreach (var p in cfg.Peers) peers.Items.Add(p);
         peers.Format += (_, e) => { if (e.ListItem is Peer p) e.Value = $"{(p.Name != "" ? p.Name : "?")}  ({string.Join(", ", p.Addrs.Take(2))})"; };
         var remove = new Button { Text = "연결 해제", AutoSize = true };
