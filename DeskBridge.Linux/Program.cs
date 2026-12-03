@@ -1,4 +1,5 @@
-// DeskBridge for Linux (X11/Xorg sessions). Mouse, keyboard and text clipboard; screen layout comes from config or the peer.
+// DeskBridge for Linux (X11/Xorg sessions). Mouse, keyboard and text clipboard; the screen layout is edited on Windows
+// (or placed here during setup) and shared between all PCs.
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -13,10 +14,13 @@ static class Program
         if (args is ["--selftest"]) return SelfTest.Run();
         var cfg = Config.Load();
         Discovery.StartResponder(cfg);
-        if (args is ["setup"] || cfg.Validate() != null) Setup.Run(cfg);
-        if (cfg.Validate() is string err) { Console.Error.WriteLine(err); return 1; }
         var dpy = XOpenDisplay(null);
         if (dpy == 0) { Console.Error.WriteLine("X 디스플레이를 열 수 없습니다. Xorg 세션에서 실행하세요 (Wayland는 지원하지 않습니다)."); return 1; }
+        int s = XDefaultScreen(dpy);
+        cfg.EnsureScreen(cfg.DeviceId, Environment.MachineName, XDisplayWidth(dpy, s), XDisplayHeight(dpy, s));
+        if (args is ["setup"] || cfg.Validate() != null) Setup.Run(cfg);
+        if (cfg.Validate() is string err) { Console.Error.WriteLine(err); return 1; }
+        cfg.Save();
         new LinuxApp(cfg, dpy).Run();
         return 0;
     }
@@ -27,29 +31,52 @@ static class Setup
     public static void Run(Config cfg)
     {
         Console.WriteLine("DeskBridge 설정 (Enter = 현재 값 유지)");
-        Console.Write("비밀번호 (두 PC가 같게, 8자 이상): ");
+        Console.Write("비밀번호 (모든 PC가 같게, 8자 이상): ");
         var key = ReadHidden();
         if (key != "") cfg.Key = key;
 
-        Console.WriteLine("같은 네트워크에서 PC를 찾는 중...");
-        var list = Discovery.Find(cfg.Port, cfg.DeviceId, 1500);
-        for (int i = 0; i < list.Count; i++) Console.WriteLine($"  {i + 1}. {list[i].Name} ({list[i].Addr})");
-        if (list.Count == 0) Console.WriteLine("  찾은 PC 없음 (상대 PC에서 이 PC를 고르게 해도 됩니다).");
-        else
+        foreach (var p in cfg.Peers.ToList())
         {
-            Console.Write("연결할 번호 (Enter = 건너뛰기): ");
-            if (int.TryParse(Console.ReadLine(), out var n) && n >= 1 && n <= list.Count)
-            {
-                var f = list[n - 1];
-                (cfg.PeerId, cfg.PeerName, cfg.PeerAddrs, cfg.PeerW, cfg.PeerH) = (f.Id, f.Name, [f.Addr.ToString()], 0, 0);
-            }
+            Console.Write($"연결된 PC {p.Name} — 연결 해제할까요? (y/N): ");
+            if ((Console.ReadLine() ?? "").Trim() == "y") cfg.RemovePeer(p.Id);
         }
 
-        Console.Write($"상대 화면 위치 l=왼쪽 r=오른쪽 t=위 b=아래 (현재 {cfg.PeerSide}): ");
-        var side = (Console.ReadLine() ?? "").Trim() switch { "l" => "left", "r" => "right", "t" => "top", "b" => "bottom", _ => null };
-        if (side != null && side != cfg.PeerSide) (cfg.PeerSide, cfg.PeerOffset, cfg.LayoutStamp) = (side, 0, DateTime.UtcNow.Ticks);
+        Console.WriteLine("같은 네트워크에서 PC를 찾는 중...");
+        var list = Discovery.Find(cfg.Port, cfg.DeviceId, 1500).Where(f => !cfg.Peers.Any(p => p.Id == f.Id)).ToList();
+        for (int i = 0; i < list.Count; i++) Console.WriteLine($"  {i + 1}. {list[i].Name} ({list[i].Addr})");
+        if (list.Count == 0) { Console.WriteLine("  새로 찾은 PC 없음 (다른 PC에서 이 PC를 추가해도 됩니다)."); }
+        else
+        {
+            Console.Write($"추가할 번호, 쉼표로 여러 개 (최대 {Config.MaxPeers}대, Enter = 건너뛰기): ");
+            foreach (var part in (Console.ReadLine() ?? "").Split(',', StringSplitOptions.TrimEntries))
+            {
+                if (!int.TryParse(part, out var n) || n < 1 || n > list.Count || cfg.Peers.Count >= Config.MaxPeers) continue;
+                var f = list[n - 1];
+                cfg.Forgotten = cfg.Forgotten.Where(x => x != f.Id).ToList();
+                cfg.AddPeer(f.Id, f.Name, [f.Addr.ToString()]);
+                Console.Write($"  {f.Name} 화면 위치: l=왼쪽 r=오른쪽 t=위 b=아래 (Enter = 오른쪽): ");
+                Place(cfg, f.Id, f.Name, (Console.ReadLine() ?? "").Trim());
+            }
+        }
         cfg.Save();
-        Console.WriteLine("저장했습니다: " + Config.FilePath);
+        Console.WriteLine("저장했습니다: " + Config.FilePath + "\n화면 배치는 Windows PC의 설정 창에서 끌어서 바꿀 수 있습니다.");
+    }
+
+    // Puts a new PC's screen against one side of ours (size is corrected when it first connects).
+    static void Place(Config cfg, string id, string name, string side)
+    {
+        var me = cfg.Me;
+        cfg.Screens = cfg.Screens.Where(s => s.Id != id).ToList();
+        const int w = 1920, h = 1080;
+        var (x, y) = side switch
+        {
+            "l" => (me.X - w, me.Y),
+            "t" => (me.X, me.Y - h),
+            "b" => (me.X, me.Y + me.H),
+            _ => (me.X + me.W, me.Y),
+        };
+        cfg.Screens = [.. cfg.Screens, new Screen(id, name, x, y, w, h)];
+        cfg.LayoutStamp = DateTime.UtcNow.Ticks;
     }
 
     static string ReadHidden()
@@ -91,20 +118,25 @@ static class Keys
         : EvdevToExt.TryGetValue(code, out var s) ? ((ushort)0, (ushort)s, true) : null;
 }
 
+
+// Same model as Windows: the PC whose physical mouse moves tracks the cursor across the layout and sends the PC
+// under it absolute positions.
 sealed class LinuxApp
 {
     enum Mode { Local, Controlling, Controlled }
-    const byte Gone = 255; // queue marker: link dropped
+    const byte Gone = 255; // inbox marker: that peer's link dropped
 
     readonly Config cfg;
     readonly Net net;
     readonly nint dpy;
     readonly nuint root;
-    readonly int w, h;
-    readonly BlockingCollection<(byte t, byte[] b)> inbox = new();
+    readonly int w, h, cx, cy;
+    readonly BlockingCollection<(string from, byte t, byte[] b)> inbox = new();
     readonly HashSet<uint> injKeys = [], injButtons = [];
     Mode mode = Mode.Local;
-    int rx, ry, cx, cy;
+    Screen target;     // controlling: screen under the cursor
+    int wx, wy;        // controlling: cursor in layout coordinates
+    string controller; // controlled: who is driving this PC
     string lastClip, lastStatus;
     bool clipOk = true;
 
@@ -121,8 +153,8 @@ sealed class LinuxApp
             ScreenSize = () => (w, h),
             Status = s => { if (s != lastStatus) Console.WriteLine(lastStatus = s); },
             Notify = Console.WriteLine,
-            OnMessage = (t, b) => inbox.Add((t, b)),
-            Disconnected = () => inbox.Add((Gone, [])),
+            OnMessage = (from, t, b) => inbox.Add((from, t, b)),
+            Disconnected = from => inbox.Add((from, Gone, [])),
         };
     }
 
@@ -135,38 +167,39 @@ sealed class LinuxApp
         while (true)
         {
             if (inbox.TryTake(out var m, mode == Mode.Controlling ? 1 : 8))
-                do OnMessage(m.t, m.b); while (inbox.TryTake(out m));
+                do OnMessage(m.from, m.t, m.b); while (inbox.TryTake(out m));
             if (mode == Mode.Controlling) PumpGrabbed(ev);
-            else if (mode == Mode.Local && net.Link != null) PollEdge();
+            else if (mode == Mode.Local && net.Count > 0) PollEdge();
             if (Environment.TickCount64 >= nextClip) { nextClip = Environment.TickCount64 + 1000; PollClipboard(); }
         }
     }
 
-    int PeerLen => Edge.Vertical(cfg.PeerSide) ? cfg.PeerH : cfg.PeerW;
+    bool Usable(Screen s) => s.Id == cfg.DeviceId || net.Connected(s.Id);
 
-    // ---------------- this PC's mouse goes to the peer ----------------
+    // ---------------- this PC's mouse goes to another PC ----------------
 
     void PollEdge()
     {
         if (!XQueryPointer(dpy, root, out _, out _, out int x, out int y, out _, out _, out uint mask)) return;
         // shortcut: no crossing while a button is held (drag-and-drop across PCs is Windows-only)
-        if ((mask & 0x1F00) != 0) return;
-        if (Edge.Cross(cfg.PeerSide, cfg.PeerOffset, PeerLen, x, y, w, h) is not int a) return;
+        if ((mask & 0x1F00) != 0 || cfg.Me is not Screen me) return;
+        if (World.Exit(cfg.Screens, me, x, y, Usable) is not { } exit) return;
         const uint masks = (1 << 2) | (1 << 3) | (1 << 6); // ButtonPress | ButtonRelease | PointerMotion
         if (XGrabPointer(dpy, root, false, masks, 1, 1, 0, 0, 0) != 0) return; // someone else holds a grab
         if (XGrabKeyboard(dpy, root, false, 1, 1, 0) != 0) { XUngrabPointer(dpy, 0); return; }
         XWarpPointer(dpy, 0, root, 0, 0, 0, 0, cx, cy);
         XSync(dpy, true);
         mode = Mode.Controlling;
-        net.Link?.Send(Msg.Enter, Bytes(wr => { wr.Write(a); wr.Write(false); }));
+        target = null;
+        SwitchTo(exit.s, exit.x, exit.y);
     }
 
     static int I(nint ev, int off) => Marshal.ReadInt32(ev, off);
 
     void PumpGrabbed(nint ev)
     {
-        var l = net.Link;
-        if (l == null) { Ungrab(cx, cy); return; }
+        var l = net.Get(target?.Id);
+        if (l == null) { BackToLocal(cx, cy); return; }
         int lastX = int.MinValue, lastY = 0;
         while (mode == Mode.Controlling && XPending(dpy) > 0)
         {
@@ -189,11 +222,30 @@ sealed class LinuxApp
         // only the final position counts: every queued motion is relative to the same warp to center
         if (mode == Mode.Controlling && lastX != int.MinValue && (lastX != cx || lastY != cy))
         {
-            int dx = lastX - cx, dy = lastY - cy;
-            l.Send(Msg.Move, Bytes(wr => { wr.Write(dx); wr.Write(dy); }));
             XWarpPointer(dpy, 0, root, 0, 0, 0, 0, cx, cy);
             XFlush(dpy);
+            MoveVirtual(lastX - cx, lastY - cy);
         }
+    }
+
+    void MoveVirtual(int dx, int dy)
+    {
+        var (u, nx, ny) = World.Step(cfg.Screens, target, wx, wy, dx, dy, Usable);
+        if (u.Id != target.Id) { SwitchTo(u, nx, ny); return; }
+        (wx, wy) = (nx, ny);
+        net.Get(u.Id)?.Send(Msg.Move, Bytes(wr => { wr.Write(nx - u.X); wr.Write(ny - u.Y); }));
+    }
+
+    // Moves control to screen u at layout point (x, y): another PC, or back to this one.
+    void SwitchTo(Screen u, int x, int y)
+    {
+        if (target != null) net.Get(target.Id)?.Send(Msg.Leave, Bytes(wr => wr.Write(false)));
+        (wx, wy) = (x, y);
+        var l = net.Get(u.Id);
+        if (u.Id == cfg.DeviceId) { BackToLocal(x - u.X, y - u.Y); return; }
+        if (l == null) { BackToLocal(cx, cy); return; }
+        target = u;
+        l.Send(Msg.Enter, Bytes(wr => { wr.Write(x - u.X); wr.Write(y - u.Y); wr.Write(""); }));
     }
 
     static void Button(uint b, bool down, Link l)
@@ -211,61 +263,54 @@ sealed class LinuxApp
         }
     }
 
-    void Ungrab(int x, int y)
+    void BackToLocal(int x, int y)
     {
-        XUngrabKeyboard(dpy, 0);
-        XUngrabPointer(dpy, 0);
+        if (mode == Mode.Controlling)
+        {
+            XUngrabKeyboard(dpy, 0);
+            XUngrabPointer(dpy, 0);
+        }
         XWarpPointer(dpy, 0, root, 0, 0, 0, 0, x, y);
         XFlush(dpy);
         mode = Mode.Local;
+        target = null;
     }
 
     void ForceLocal()
     {
-        Ungrab(cx, cy);
-        net.Link?.Send(Msg.Leave, []);
+        net.Get(target?.Id)?.Send(Msg.Leave, Bytes(wr => wr.Write(false)));
+        BackToLocal(cx, cy);
     }
 
-    // ---------------- the peer's mouse comes to this PC ----------------
+    // ---------------- another PC's mouse comes to this one ----------------
 
-    void OnMessage(byte t, byte[] b)
+    void OnMessage(string from, byte t, byte[] b)
     {
         var r = new BinaryReader(new MemoryStream(b));
+        bool fromController = mode == Mode.Controlled && from == controller;
         switch (t)
         {
             case Msg.Enter:
                 {
-                    (rx, ry) = Edge.Entry(cfg.PeerSide, r.ReadInt32(), w, h);
+                    int x = r.ReadInt32(), y = r.ReadInt32();
+                    if (mode == Mode.Controlling) BackToLocal(cx, cy); // another PC's mouse took over
+                    if (mode == Mode.Controlled && controller != from) ReleaseInjected();
+                    controller = from;
                     mode = Mode.Controlled;
-                    XTestFakeMotionEvent(dpy, -1, rx, ry, 0);
-                    break;
-                }
-            case Msg.Return:
-                {
-                    var (x, y) = Edge.Entry(cfg.PeerSide, r.ReadInt32(), w, h);
-                    if (mode == Mode.Controlling) Ungrab(x, y);
+                    XTestFakeMotionEvent(dpy, -1, x, y, 0);
                     break;
                 }
             case Msg.Move:
                 {
-                    int dx = r.ReadInt32(), dy = r.ReadInt32();
-                    if (mode != Mode.Controlled) break;
-                    rx = Math.Clamp(rx + dx, 0, w - 1);
-                    ry = Math.Clamp(ry + dy, 0, h - 1);
-                    XTestFakeMotionEvent(dpy, -1, rx, ry, 0);
-                    if (Edge.Toward(cfg.PeerSide, dx, dy) && Edge.Cross(cfg.PeerSide, cfg.PeerOffset, PeerLen, rx, ry, w, h) is int a)
-                    {
-                        ReleaseInjected();
-                        mode = Mode.Local;
-                        net.Link?.Send(Msg.Return, Bytes(wr => { wr.Write(a); wr.Write(false); }));
-                    }
+                    int x = r.ReadInt32(), y = r.ReadInt32();
+                    if (fromController) XTestFakeMotionEvent(dpy, -1, Math.Clamp(x, 0, w - 1), Math.Clamp(y, 0, h - 1), 0);
                     break;
                 }
             case Msg.Button:
                 {
                     uint b2 = r.ReadByte() switch { 0 => 1u, 1 => 3u, _ => 2u };
                     bool down = r.ReadBoolean();
-                    if (mode != Mode.Controlled) break;
+                    if (!fromController) break;
                     XTestFakeButtonEvent(dpy, b2, down, 0);
                     if (down) injButtons.Add(b2); else injButtons.Remove(b2);
                     break;
@@ -274,7 +319,7 @@ sealed class LinuxApp
                 {
                     short d = r.ReadInt16();
                     bool hz = r.ReadBoolean();
-                    if (mode != Mode.Controlled || d == 0) break;
+                    if (!fromController || d == 0) break;
                     uint btn = hz ? (d > 0 ? 7u : 6u) : (d > 0 ? 4u : 5u);
                     for (int i = Math.Max(1, Math.Abs(d) / 120); i > 0; i--) { XTestFakeButtonEvent(dpy, btn, true, 0); XTestFakeButtonEvent(dpy, btn, false, 0); }
                     break;
@@ -284,26 +329,37 @@ sealed class LinuxApp
                     ushort vk = r.ReadUInt16(), scan = r.ReadUInt16();
                     bool ext = r.ReadBoolean(), up = r.ReadBoolean();
                     int code = Keys.ToEvdev(vk, scan, ext);
-                    if (mode != Mode.Controlled || code == 0) break;
+                    if (!fromController || code == 0) break;
                     uint kc = (uint)code + 8;
                     XTestFakeKeyEvent(dpy, kc, !up, 0);
                     if (up) injKeys.Remove(kc); else injKeys.Add(kc);
                     break;
                 }
             case Msg.Leave:
-                if (mode == Mode.Controlled) { ReleaseInjected(); mode = Mode.Local; }
-                break;
+                {
+                    bool capture = r.ReadBoolean();
+                    if (!fromController) break;
+                    StopControlled();
+                    if (capture) net.Get(from)?.Send(Msg.Return, Bytes(wr => wr.Write(false))); // no file drags on Linux
+                    break;
+                }
             case Msg.ClipText:
                 SetClipboard(Encoding.UTF8.GetString(b));
                 break;
             case Gone:
-                if (mode == Mode.Controlling) Ungrab(cx, cy);
-                if (mode == Mode.Controlled) ReleaseInjected();
-                mode = Mode.Local;
+                if (mode == Mode.Controlling && target?.Id == from) BackToLocal(cx, cy);
+                if (mode == Mode.Controlled && controller == from) StopControlled();
                 break;
             // ClipImage and file transfer are Windows-only; Linux never asks for files, so none arrive
         }
         XFlush(dpy);
+    }
+
+    void StopControlled()
+    {
+        ReleaseInjected();
+        mode = Mode.Local;
+        controller = null;
     }
 
     void ReleaseInjected()
@@ -326,12 +382,11 @@ sealed class LinuxApp
     // shortcut: polls xclip once a second; switch to X selection events if the delay or process spawning matters.
     void PollClipboard()
     {
-        var l = net.Link;
-        if (l == null || !clipOk) return;
+        if (net.Count == 0 || !clipOk) return;
         var s = Xclip("-o", null);
         if (s == null || s == lastClip) return;
         lastClip = s;
-        if (s.Length > 0) l.Send(Msg.ClipText, Encoding.UTF8.GetBytes(s));
+        if (s.Length > 0) net.SendAll(Msg.ClipText, Encoding.UTF8.GetBytes(s));
     }
 
     void SetClipboard(string s)

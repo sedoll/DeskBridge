@@ -1,4 +1,5 @@
-// Platform-neutral parts shared by the Windows app and the Linux port: config, screen layout, discovery, connection manager.
+// Platform-neutral parts shared by the Windows app and the Linux port: config, screen layout, discovery, connections.
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -6,20 +7,27 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
+sealed record Peer(string Id, string Name, List<string> Addrs);
+
+// One PC's screen placed in the shared layout ("world" pixel coordinates). Lists of these are replaced, never mutated,
+// so other threads can read them without locks.
+sealed record Screen(string Id, string Name, int X, int Y, int W, int H)
+{
+    public bool Contains(int x, int y) => x >= X && x < X + W && y >= Y && y < Y + H;
+}
+
 sealed class Config
 {
+    public const int MaxPeers = 3; // 4 PCs in total
+
     public string DeviceId { get; set; } = "";
     public int Port { get; set; } = 24850;
     public string Key { get; set; } = "";
-    public string Peer { get; set; } = "";              // optional manual address (Tailscale IP, DDNS name, ...)
-    public string PeerId { get; set; } = "";            // learned on first connection
-    public string PeerName { get; set; } = "";
-    public List<string> PeerAddrs { get; set; } = [];   // every address the peer was seen at or reported; tried on reconnect
-    public string PeerSide { get; set; } = "right";     // side of THIS screen the peer's screen touches
-    public int PeerOffset { get; set; }                 // peer screen start minus ours, in pixels along that side
-    public int PeerW { get; set; }
-    public int PeerH { get; set; }
-    public long LayoutStamp { get; set; }               // newer layout wins when the two PCs disagree
+    public string Peer { get; set; } = "";                 // optional manual addresses, comma separated (Tailscale IP, DDNS, ...)
+    public List<Peer> Peers { get; set; } = [];
+    public List<string> Forgotten { get; set; } = [];      // removed by the user: not re-added when another PC mentions them
+    public List<Screen> Screens { get; set; } = [];
+    public long LayoutStamp { get; set; }                  // newer layout wins when PCs disagree
 
     public static string FilePath => Path.Combine(AppContext.BaseDirectory, "deskbridge.json");
     static readonly object gate = new();
@@ -30,7 +38,7 @@ sealed class Config
         Config c;
         try { c = JsonSerializer.Deserialize<Config>(File.ReadAllText(FilePath)) ?? new Config(); }
         catch (Exception e) when (e is IOException or JsonException) { c = new Config(); }
-        c.PeerAddrs ??= [];
+        (c.Peers, c.Forgotten, c.Screens) = (c.Peers ?? [], c.Forgotten ?? [], c.Screens ?? []);
         if (string.IsNullOrEmpty(c.DeviceId))
         {
             c.DeviceId = Guid.NewGuid().ToString("N");
@@ -40,8 +48,7 @@ sealed class Config
     }
 
     public string Validate() =>
-        (Key ?? "").Length < 8 ? "비밀번호를 8자 이상으로 정해 주세요 (두 PC가 같아야 합니다)."
-        : !Edge.IsSide(PeerSide) ? "상대 PC 위치를 골라 주세요."
+        (Key ?? "").Length < 8 ? "비밀번호를 8자 이상으로 정해 주세요 (모든 PC가 같아야 합니다)."
         : Port is < 1 or > 65535 ? "포트는 1~65535 사이여야 합니다."
         : null;
 
@@ -49,33 +56,66 @@ sealed class Config
     {
         lock (gate) File.WriteAllText(FilePath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
     }
-}
 
-// Peer screen touches one side of ours. Positions along that side are measured from each screen's own top/left.
-static class Edge
-{
-    public static bool IsSide(string s) => s is "left" or "right" or "top" or "bottom";
-    public static bool Vertical(string side) => side is "left" or "right"; // the shared edge is a vertical line
-    public static string Opposite(string s) => s switch { "left" => "right", "right" => "left", "top" => "bottom", _ => "top" };
+    public Screen Me => Screens.Find(s => s.Id == DeviceId);
 
-    // Cursor (x, y relative to our screen of size w*h) is on the peer's side inside the shared span -> position along the
-    // side in the peer's coordinates; otherwise null. peerLen <= 0 means unknown size: the whole side counts.
-    public static int? Cross(string side, int offset, int peerLen, int x, int y, int w, int h)
+    // Adds a screen for id (to the right of everything) or updates its name and size in place.
+    public void EnsureScreen(string id, string name, int w, int h)
     {
-        bool at = side switch { "right" => x >= w - 1, "left" => x <= 0, "bottom" => y >= h - 1, _ => y <= 0 };
-        if (!at) return null;
-        int a = (Vertical(side) ? y : x) - offset;
-        return peerLen <= 0 || (a >= 0 && a < peerLen) ? a : null;
+        var list = new List<Screen>(Screens);
+        int i = list.FindIndex(s => s.Id == id);
+        if (i >= 0) list[i] = list[i] with { Name = name, W = w > 0 ? w : list[i].W, H = h > 0 ? h : list[i].H };
+        else list.Add(new Screen(id, name, list.Count == 0 ? 0 : list.Max(s => s.X + s.W), list.Count == 0 ? 0 : list[0].Y,
+            w > 0 ? w : 1920, h > 0 ? h : 1080));
+        Screens = list;
     }
 
-    public static bool Toward(string side, int dx, int dy) =>
-        side switch { "right" => dx > 0, "left" => dx < 0, "bottom" => dy > 0, _ => dy < 0 };
-
-    // Where the cursor appears on our screen when it arrives from the peer on `side` at position a along that side.
-    public static (int x, int y) Entry(string side, int a, int w, int h)
+    public void AddPeer(string id, string name, IEnumerable<string> addrs)
     {
-        int v = Math.Clamp(a, 0, (Vertical(side) ? h : w) - 1);
-        return side switch { "right" => (w - 3, v), "left" => (2, v), "bottom" => (v, h - 3), _ => (v, 2) };
+        var list = new List<Peer>(Peers);
+        int i = list.FindIndex(p => p.Id == id);
+        var merged = addrs.Concat(i >= 0 ? list[i].Addrs : []).Where(a => IPAddress.TryParse(a, out _)).Distinct().Take(16).ToList();
+        var p = new Peer(id, name, merged);
+        if (i >= 0) list[i] = p; else list.Add(p);
+        Peers = list;
+    }
+
+    public void RemovePeer(string id)
+    {
+        Peers = Peers.Where(p => p.Id != id).ToList();
+        Screens = Screens.Where(s => s.Id != id).ToList();
+        if (!Forgotten.Contains(id)) Forgotten = [.. Forgotten, id];
+        LayoutStamp = DateTime.UtcNow.Ticks;
+    }
+}
+
+// Cursor movement across the shared layout.
+static class World
+{
+    public static Screen At(IEnumerable<Screen> all, int x, int y, Func<Screen, bool> usable) =>
+        all.FirstOrDefault(s => s.Contains(x, y) && usable(s));
+
+    // Cursor at (lx, ly) on our own screen is pressed against an edge that touches another usable screen -> that
+    // screen and the world point just across the edge.
+    public static (Screen s, int x, int y)? Exit(IEnumerable<Screen> all, Screen me, int lx, int ly, Func<Screen, bool> usable)
+    {
+        foreach (var (dx, dy) in new[] { (-1, 0), (1, 0), (0, -1), (0, 1) })
+        {
+            bool at = dx < 0 ? lx <= 0 : dx > 0 ? lx >= me.W - 1 : dy < 0 ? ly <= 0 : ly >= me.H - 1;
+            if (!at) continue;
+            int x = me.X + lx + dx, y = me.Y + ly + dy;
+            if (At(all, x, y, usable) is Screen u && u.Id != me.Id) return (u, x, y);
+        }
+        return null;
+    }
+
+    // Moves the virtual cursor (x, y on screen cur) by (dx, dy). Where no usable screen is, it slides along cur's edge.
+    public static (Screen s, int x, int y) Step(IEnumerable<Screen> all, Screen cur, int x, int y, int dx, int dy, Func<Screen, bool> usable)
+    {
+        int nx = x + dx, ny = y + dy;
+        if (cur.Contains(nx, ny)) return (cur, nx, ny);
+        if (At(all, nx, ny, usable) is Screen u) return (u, nx, ny);
+        return (cur, Math.Clamp(nx, cur.X, cur.X + cur.W - 1), Math.Clamp(ny, cur.Y, cur.Y + cur.H - 1));
     }
 }
 
@@ -84,8 +124,8 @@ static class Discovery
     const string Ask = "DESKBRIDGE?", Answer = "DESKBRIDGE!";
     public record Found(string Id, string Name, IPAddress Addr, int Port);
 
-    // Answers LAN broadcasts so the peer can find this PC (first pairing, and after its DHCP address changed).
-    // Started before the first-run settings window, so two freshly installed PCs can find each other.
+    // Answers LAN broadcasts so other PCs can find this one (first pairing, and after its DHCP address changed).
+    // Started before the first-run settings window, so freshly installed PCs can find each other.
     public static void StartResponder(Config cfg) => new Thread(() => Respond(cfg)) { IsBackground = true, Name = "disc" }.Start();
 
     static void Respond(Config cfg)
@@ -149,30 +189,24 @@ static class Discovery
     }
 }
 
-// Keeps one link to the paired PC alive: listens, and while disconnected keeps dialing every known address
-// (LAN rediscovery first), so it reconnects by itself after a network change.
+// Keeps a link to every paired PC (full mesh, up to 3 peers): listens, and keeps dialing every peer that is not
+// connected (LAN rediscovery first), so links come back by themselves after a network change. PCs paired with a
+// peer are introduced to each other through it, so pairing each PC once is enough.
 sealed class Net
 {
-    const int ProtoVersion = 2;
+    const int ProtoVersion = 3;
     readonly Config cfg;
     readonly byte[] psk;
     readonly AutoResetEvent kick = new(false);
-    readonly object linkGate = new();
-    volatile Link link;
+    readonly ConcurrentDictionary<string, Link> links = new();   // by peer id
+    readonly ConcurrentDictionary<string, byte> dialing = new();
     volatile bool paused;
-
-    // Disconnect and stay disconnected (no dialing, incoming refused) until set back to false.
-    public bool Paused
-    {
-        get => paused;
-        set { paused = value; if (value) link?.Close(); else kick.Set(); }
-    }
 
     public Func<(int w, int h)> ScreenSize = () => (0, 0);
     public Action<string> Status = _ => { }, Notify = _ => { };
-    public Action<byte, byte[]> OnMessage = (_, _) => { };  // receive thread
-    public Action Disconnected = () => { };                 // receive thread, after the link is gone
-    public Action LayoutChanged = () => { };                // receive thread
+    public Action<string, byte, byte[]> OnMessage = (_, _, _) => { };  // receive thread: (peer id, type, body)
+    public Action<string> Disconnected = _ => { };                     // receive thread, after that peer's link is gone
+    public Action Changed = () => { };                                 // peers or layout changed (receive thread)
 
     public Net(Config cfg)
     {
@@ -180,7 +214,17 @@ sealed class Net
         psk = Link.DeriveKey(cfg.Key);
     }
 
-    public Link Link => link;
+    public Link Get(string id) => id != null && links.TryGetValue(id, out var l) ? l : null;
+    public bool Connected(string id) => links.ContainsKey(id);
+    public int Count => links.Count;
+    public void SendAll(byte type, byte[] body) { foreach (var l in links.Values) l.Send(type, body); }
+
+    // Disconnect everything and stay disconnected (no dialing, incoming refused) until set back to false.
+    public bool Paused
+    {
+        get => paused;
+        set { paused = value; if (value) foreach (var l in links.Values) l.Close(); else kick.Set(); UpdateStatus(); }
+    }
 
     public void Start()
     {
@@ -188,12 +232,17 @@ sealed class Net
         new Thread(DialLoop) { IsBackground = true, Name = "dial" }.Start();
         NetworkChange.NetworkAddressChanged += (_, _) =>
         {
-            // our end of the link vanished (Wi-Fi switched, VPN dropped): don't wait ~20s for keepalive to notice
-            var l = link;
-            if (l != null && !Unicast().Any(a => a.Address.Equals(l.LocalAddress))) l.Close();
+            // our end of a link vanished (Wi-Fi switched, VPN dropped): don't wait ~20s for keepalive to notice
+            var mine = Unicast().Select(a => a.Address).ToList();
+            foreach (var l in links.Values) if (!mine.Any(a => a.Equals(l.LocalAddress))) l.Close();
             kick.Set();
         };
+        UpdateStatus();
     }
+
+    void UpdateStatus() => Status(paused ? "DeskBridge: 연결 끊김 (메뉴에서 다시 연결)"
+        : cfg.Peers.Count == 0 ? $"DeskBridge: 접속 대기 (포트 {cfg.Port})"
+        : $"DeskBridge: {links.Count}/{cfg.Peers.Count}대 연결됨");
 
     public static IEnumerable<UnicastIPAddressInformation> Unicast()
     {
@@ -226,7 +275,7 @@ sealed class Net
         while (true)
         {
             var c = lis.AcceptTcpClient();
-            if (link != null || paused) { c.Close(); continue; }
+            if (paused) { c.Close(); continue; }
             new Thread(() => RunLink(c, true)) { IsBackground = true, Name = "link-in" }.Start();
         }
     }
@@ -235,30 +284,45 @@ sealed class Net
     {
         while (true)
         {
-            if (paused) Status("DeskBridge: 연결 끊김 (메뉴에서 다시 연결)");
-            else if (link == null && (cfg.PeerId != "" || cfg.PeerAddrs.Count > 0 || cfg.Peer != ""))
+            if (!paused)
             {
-                Status("DeskBridge: " + (cfg.PeerName != "" ? cfg.PeerName : "상대 PC") + " 찾는 중");
-                var c = DialAny(Candidates());
-                if (c != null && link == null) RunLink(c, false); // blocks while connected
-                else c?.Close();
+                var missing = cfg.Peers.Where(p => !links.ContainsKey(p.Id) && !dialing.ContainsKey(p.Id)).ToList();
+                // LAN first: finds peers even if their DHCP address changed
+                var lan = missing.Count > 0 ? Discovery.Find(cfg.Port, cfg.DeviceId, 600) : [];
+                foreach (var p in missing)
+                    Dial(p.Id, lan.Where(f => f.Id == p.Id).Select(f => new IPEndPoint(f.Addr, f.Port)).Concat(Resolve(p.Addrs)));
+                // manual addresses: only while none of the connected peers sits at that address
+                var connectedAt = links.Values.Select(l => l.RemoteAddress).ToList();
+                foreach (var s in cfg.Peer.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    var eps = Resolve([s]).Where(e => !connectedAt.Any(a => a.Equals(e.Address))).ToList();
+                    if (eps.Count > 0 && cfg.Peers.Count < Config.MaxPeers) Dial("addr:" + s, eps);
+                }
             }
-            else if (link == null) Status($"DeskBridge: 접속 대기 (포트 {cfg.Port})");
             kick.WaitOne(Random.Shared.Next(2000, 4000)); // jitter so two PCs dialing each other rarely collide
         }
     }
 
-    List<IPEndPoint> Candidates()
+    IEnumerable<IPEndPoint> Resolve(IEnumerable<string> addrs)
     {
-        var eps = new List<IPEndPoint>();
-        if (cfg.PeerId != "") // LAN first: finds the peer even if its DHCP address changed
-            eps.AddRange(Discovery.Find(cfg.Port, cfg.DeviceId, 600).Where(f => f.Id == cfg.PeerId).Select(f => new IPEndPoint(f.Addr, f.Port)));
-        foreach (var s in cfg.PeerAddrs.Append(cfg.Peer).Where(s => !string.IsNullOrWhiteSpace(s)))
+        foreach (var s in addrs)
         {
-            if (IPAddress.TryParse(s, out var ip)) eps.Add(new IPEndPoint(ip, cfg.Port));
-            else try { eps.AddRange(Dns.GetHostAddresses(s.Trim()).Select(a => new IPEndPoint(a, cfg.Port))); } catch (SocketException) { }
+            if (IPAddress.TryParse(s, out var ip)) { yield return new IPEndPoint(ip, cfg.Port); continue; }
+            IPAddress[] found = [];
+            try { found = Dns.GetHostAddresses(s); } catch (SocketException) { }
+            foreach (var a in found) yield return new IPEndPoint(a, cfg.Port);
         }
-        return eps.DistinctBy(e => e.ToString()).ToList();
+    }
+
+    void Dial(string key, IEnumerable<IPEndPoint> endpoints)
+    {
+        var eps = endpoints.DistinctBy(e => e.ToString()).ToList();
+        if (eps.Count == 0 || !dialing.TryAdd(key, 0)) return;
+        Task.Run(() =>
+        {
+            try { if (DialAny(eps) is TcpClient c) RunLink(c, false); } // blocks while connected
+            finally { dialing.TryRemove(key, out _); }
+        });
     }
 
     // Tries all addresses at once; keeps the first in list order that answered (LAN beats VPN).
@@ -280,57 +344,72 @@ sealed class Net
         return win;
     }
 
+    record Info(int Proto, string Id, string Name, List<string> Addrs, int W, int H, List<Screen> Screens, long Stamp, List<Peer> Peers);
+
     void RunLink(TcpClient c, bool isServer)
     {
         Link l;
-        var remote = (c.Client.RemoteEndPoint as IPEndPoint)?.Address;
-        if (remote?.IsIPv4MappedToIPv6 == true) remote = remote.MapToIPv4();
         try { l = Link.Establish(c, psk, isServer); }
         catch (Exception e) when (e is IOException or SocketException or CryptographicException or InvalidDataException)
         {
             c.Close();
-            if (e is CryptographicException) Notify("상대 PC의 비밀번호가 다릅니다.");
+            if (e is CryptographicException) Notify("다른 PC와 비밀번호가 다릅니다.");
             return;
-        }
-        lock (linkGate)
-        {
-            if (link != null || paused) { l.Close(); return; } // the other direction won the race, or user disconnected
-            link = l;
         }
         var (w, h) = ScreenSize();
         l.Send(Msg.Info, JsonSerializer.SerializeToUtf8Bytes(new Info(ProtoVersion, cfg.DeviceId, Environment.MachineName, MyAddrs(),
-            w, h, cfg.PeerSide, cfg.PeerOffset, cfg.LayoutStamp)));
-        Status("DeskBridge: 연결됨 " + remote);
-        try { l.RunReceive((t, b) => { if (t == Msg.Info) OnInfo(b, remote); else OnMessage(t, b); }); }
+            w, h, cfg.Screens, cfg.LayoutStamp, cfg.Peers)));
+        string peer = null; // known once the peer's Info arrives (always its first message)
+        try
+        {
+            l.RunReceive((t, b) =>
+            {
+                if (peer != null) { OnMessage(peer, t, b); return; }
+                if (t != Msg.Info || OnInfo(l, b) is not string id) { l.Close(); return; }
+                peer = id;
+                UpdateStatus();
+                Changed();
+            });
+        }
         finally
         {
-            lock (linkGate) if (link == l) link = null;
             l.Close();
-            Disconnected();
+            if (peer != null && links.TryRemove(new KeyValuePair<string, Link>(peer, l)))
+            {
+                Disconnected(peer);
+                UpdateStatus();
+            }
             kick.Set();
         }
     }
 
-    record Info(int Proto, string Id, string Name, List<string> Addrs, int W, int H, string Side, int Offset, long Stamp);
-
-    void OnInfo(byte[] b, IPAddress remote)
+    // Registers the link; returns the peer id, or null to drop it.
+    string OnInfo(Link l, byte[] b)
     {
         var i = JsonSerializer.Deserialize<Info>(b);
-        if (i.Proto != ProtoVersion) { Notify("상대 PC의 DeskBridge 버전이 다릅니다. 두 PC 모두 업데이트하세요."); link?.Close(); return; }
-        cfg.PeerId = i.Id ?? "";
-        cfg.PeerName = i.Name ?? "";
-        cfg.PeerW = i.W;
-        cfg.PeerH = i.H;
-        var addrs = new List<string>();
-        if (remote != null) addrs.Add(remote.ToString());
-        addrs.AddRange(i.Addrs ?? []);
-        addrs.AddRange(cfg.PeerAddrs);
-        cfg.PeerAddrs = addrs.Where(a => IPAddress.TryParse(a, out _)).Distinct().Take(16).ToList();
-        // the newer layout wins; on a tie (fresh pairing) the PC with the smaller id decides
-        if (Edge.IsSide(i.Side) && (i.Stamp > cfg.LayoutStamp || (i.Stamp == cfg.LayoutStamp && string.CompareOrdinal(cfg.DeviceId, i.Id) > 0)))
-            (cfg.PeerSide, cfg.PeerOffset, cfg.LayoutStamp) = (Edge.Opposite(i.Side), -i.Offset, i.Stamp);
-        try { cfg.Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        Notify("연결됨: " + cfg.PeerName);
-        LayoutChanged();
+        if (i.Proto != ProtoVersion) { Notify("다른 PC의 DeskBridge 버전이 다릅니다. 모든 PC를 업데이트하세요."); return null; }
+        if (string.IsNullOrEmpty(i.Id) || i.Id == cfg.DeviceId) return null;
+        bool known = cfg.Peers.Any(p => p.Id == i.Id);
+        if (!known && cfg.Peers.Count >= Config.MaxPeers) { Notify($"PC는 최대 {Config.MaxPeers + 1}대까지 연결할 수 있습니다."); return null; }
+        if (paused || !links.TryAdd(i.Id, l)) return null; // already linked the other way round (or user disconnected)
+        lock (cfg)
+        {
+            cfg.Forgotten = cfg.Forgotten.Where(f => f != i.Id).ToList(); // it connected to us with the password: paired again
+            cfg.AddPeer(i.Id, i.Name ?? "", new[] { l.RemoteAddress.ToString() }.Concat(i.Addrs ?? []));
+            // introductions: PCs this peer is paired with become our peers too
+            foreach (var p in i.Peers ?? [])
+                if (p.Id != cfg.DeviceId && !cfg.Forgotten.Contains(p.Id) && (cfg.Peers.Any(q => q.Id == p.Id) || cfg.Peers.Count < Config.MaxPeers))
+                    cfg.AddPeer(p.Id, p.Name, p.Addrs);
+            // the newer layout wins; on a tie (fresh pairing) the PC with the smaller id decides
+            if (i.Screens is { Count: > 0 } && (i.Stamp > cfg.LayoutStamp || (i.Stamp == cfg.LayoutStamp && string.CompareOrdinal(cfg.DeviceId, i.Id) > 0)))
+                (cfg.Screens, cfg.LayoutStamp) = (i.Screens.Where(s => s.Id == cfg.DeviceId || cfg.Peers.Any(p => p.Id == s.Id)).ToList(), i.Stamp);
+            var (w, h) = ScreenSize();
+            cfg.EnsureScreen(cfg.DeviceId, Environment.MachineName, w, h);
+            foreach (var p in cfg.Peers) cfg.EnsureScreen(p.Id, p.Name, p.Id == i.Id ? i.W : 0, p.Id == i.Id ? i.H : 0);
+            try { cfg.Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        Notify("연결됨: " + i.Name);
+        kick.Set(); // dial newly introduced peers now
+        return i.Id;
     }
 }

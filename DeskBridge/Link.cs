@@ -25,12 +25,15 @@ sealed class Link
     readonly BlockingCollection<(byte, byte[])> hi = new(), lo = new(8);
     int closed;
     public readonly IPAddress LocalAddress;
+    public readonly IPAddress RemoteAddress;
 
     Link(TcpClient tcp, byte[] txKey, byte[] rxKey)
     {
         this.tcp = tcp;
         var a = ((IPEndPoint)tcp.Client.LocalEndPoint).Address;
         LocalAddress = a.IsIPv4MappedToIPv6 ? a.MapToIPv4() : a;
+        var r = ((IPEndPoint)tcp.Client.RemoteEndPoint).Address;
+        RemoteAddress = r.IsIPv4MappedToIPv6 ? r.MapToIPv4() : r;
         ns = tcp.GetStream();
         tx = new AesGcm(txKey, 16);
         rx = new AesGcm(rxKey, 16);

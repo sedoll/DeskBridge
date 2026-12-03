@@ -1,11 +1,9 @@
-﻿using System.Diagnostics;
-using System.Drawing.Imaging;
+﻿using System.Drawing.Imaging;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using static Native;
 
 static class Program
@@ -15,7 +13,7 @@ static class Program
     {
         if (args.Length > 0 && args[0] == "--selftest") return SelfTest.Run();
         ApplicationConfiguration.Initialize();
-        ShowCursors(); // undo hidden cursors in case a previous run crashed while controlling the peer
+        ShowCursors(); // undo hidden cursors in case a previous run crashed while controlling another PC
         var cfg = Config.Load();
         Firewall.EnsureRule();
         Discovery.StartResponder(cfg);
@@ -59,6 +57,8 @@ sealed class Catcher : Form
     }
 }
 
+// The PC whose physical mouse moves is the controller: it tracks the cursor across the whole layout itself and sends
+// the PC under it absolute positions. Controlled PCs only inject what they are told.
 sealed class App : Form
 {
     enum Mode { Local, Controlling, Controlled }
@@ -69,14 +69,21 @@ sealed class App : Form
     readonly Catcher catcher = new();
     readonly HookProc mouseProc, keyProc; // kept alive: the hooks call into these delegates
     IntPtr mouseHook, keyHook;
-    Link link => net.Link;
 
     // UI-thread state
     Mode mode = Mode.Local;
     Rectangle vs;
     Point center;
-    bool capturing, peerHoldsFiles, injLeftDown;
+    bool capturing;
+    string holder;                    // PC holding the files of the drag in progress (may be this one), else null
+    Screen target;                    // controlling: screen under the cursor
+    int wx, wy;                       // controlling: cursor in layout coordinates
+    bool remoteLeftDown;              // controlling: left button pressed on the target
+    (Screen s, int x, int y) pending; // controlling: where the cursor goes once the target reports its drag
+    System.Windows.Forms.Timer captureTimeout;
+    string controller;                // controlled: who is driving this PC
     int rx, ry;
+    bool injLeftDown;
     readonly HashSet<(ushort vk, ushort scan, bool ext)> injKeys = [];
     DateTime clipIgnoreUntil;
 
@@ -93,21 +100,21 @@ sealed class App : Form
     public App(Config cfg)
     {
         this.cfg = cfg;
+        mouseProc = MouseProc;
+        keyProc = KeyProc;
+        ShowInTaskbar = false;
         net = new Net(cfg)
         {
             ScreenSize = () => (vs.Width, vs.Height),
             Status = Status,
             Notify = Notify,
             OnMessage = OnMessage,
-            Disconnected = () =>
+            Disconnected = id =>
             {
                 if (rxFile != null) { rxFile.Dispose(); rxFile = null; TryDelete(rxPath); } // drop the partial file
-                BeginInvoke(OnDisconnected);
+                BeginInvoke(() => OnDisconnected(id));
             },
         };
-        mouseProc = MouseProc;
-        keyProc = KeyProc;
-        ShowInTaskbar = false;
         var menu = new ContextMenuStrip();
         var toggle = new ToolStripMenuItem("연결 끊기");
         toggle.Click += (_, _) =>
@@ -118,7 +125,7 @@ sealed class App : Form
         menu.Items.Add(toggle);
         menu.Items.Add("설정", null, (_, _) => OpenSettings());
         menu.Items.Add("종료", null, (_, _) => Close());
-        tray = new NotifyIcon { Icon = SystemIcons.Application, Visible = true, ContextMenuStrip = menu, Text = "DeskBridge: 연결 대기" };
+        tray = new NotifyIcon { Icon = SystemIcons.Application, Visible = true, ContextMenuStrip = menu, Text = "DeskBridge" };
         tray.DoubleClick += (_, _) => OpenSettings();
     }
 
@@ -143,8 +150,8 @@ sealed class App : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        vs = SystemInformation.VirtualScreen;
-        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (_, _) => BeginInvoke(() => vs = SystemInformation.VirtualScreen);
+        UpdateScreen();
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (_, _) => BeginInvoke(UpdateScreen);
         AddClipboardFormatListener(Handle);
         var mod = GetModuleHandle(null);
         mouseHook = SetWindowsHookEx(WH_MOUSE_LL, mouseProc, mod, 0);
@@ -152,12 +159,19 @@ sealed class App : Form
         net.Start();
     }
 
+    void UpdateScreen()
+    {
+        vs = SystemInformation.VirtualScreen;
+        lock (cfg) cfg.EnsureScreen(cfg.DeviceId, Environment.MachineName, vs.Width, vs.Height);
+        try { cfg.Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         UnhookWindowsHookEx(mouseHook);
         UnhookWindowsHookEx(keyHook);
         tray.Visible = false;
-        link?.Close();
+        net.Paused = true;
         ShowCursors();
         RestoreMouseKeys();
         base.OnFormClosed(e);
@@ -173,72 +187,65 @@ sealed class App : Form
         return ms.ToArray();
     }
 
-    // Position along the peer's side (peer coordinates) if pt is where the cursor crosses over; else null.
-    int? CrossAt(Point pt) => Edge.Cross(cfg.PeerSide, cfg.PeerOffset, Edge.Vertical(cfg.PeerSide) ? cfg.PeerH : cfg.PeerW,
-        pt.X - vs.Left, pt.Y - vs.Top, vs.Width, vs.Height);
-
-    Point EntryPoint(int a)
-    {
-        var (x, y) = Edge.Entry(cfg.PeerSide, a, vs.Width, vs.Height);
-        return new Point(vs.Left + x, vs.Top + y);
-    }
-
-    // ---------------- network ----------------
+    bool Usable(Screen s) => s.Id == cfg.DeviceId || net.Connected(s.Id);
 
     static void TryDelete(string p) { try { File.Delete(p); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
 
-    void OnDisconnected()
+    void OnDisconnected(string id)
     {
-        if (mode == Mode.Controlled) ReleaseInjected();
-        if (mode == Mode.Controlling) ShowCursors();
-        mode = Mode.Local;
-        capturing = peerHoldsFiles = false;
-        heldFiles = null;
-        Notify("연결이 끊겼습니다.");
+        if (mode == Mode.Controlling && target?.Id == id) BackToLocal(center);
+        if (mode == Mode.Controlled && controller == id) StopControlled();
+        if (holder == id) holder = null;
+        Notify("연결이 끊겼습니다: " + (cfg.Peers.Find(p => p.Id == id)?.Name ?? id));
     }
 
+    // ---------------- messages ----------------
+
     // receive thread
-    void OnMessage(byte t, byte[] b)
+    void OnMessage(string from, byte t, byte[] b)
     {
         switch (t)
         {
             case Msg.FileStart: case Msg.FileChunk: case Msg.FilesEnd: FileRecv(t, b); return;
-            case Msg.DropRequest: SendHeldFiles(); return;
+            case Msg.DropRequest: SendHeldFiles(net.Get(from)); return;
         }
-        BeginInvoke(() => OnUiMessage(t, b));
+        BeginInvoke(() => OnUiMessage(from, t, b));
     }
 
-    void OnUiMessage(byte t, byte[] b)
+    void OnUiMessage(string from, byte t, byte[] b)
     {
         var r = new BinaryReader(new MemoryStream(b));
+        bool fromController = mode == Mode.Controlled && from == controller;
         switch (t)
         {
             case Msg.Enter:
                 {
-                    var p = EntryPoint(r.ReadInt32());
-                    peerHoldsFiles = r.ReadBoolean();
+                    int x = r.ReadInt32(), y = r.ReadInt32();
+                    var h = r.ReadString();
+                    if (mode == Mode.Controlling) BackToLocal(center); // another PC's mouse took over
+                    if (mode == Mode.Controlled && controller != from) ReleaseInjected();
+                    holder = h == "" ? null : h;
+                    controller = from;
                     mode = Mode.Controlled;
-                    (rx, ry) = (p.X, p.Y);
+                    (rx, ry) = (vs.Left + x, vs.Top + y);
                     MoveAbs(rx, ry, vs);
                     ForceCursorVisible();
                     break;
                 }
             case Msg.Move:
                 {
-                    int dx = r.ReadInt32(), dy = r.ReadInt32();
-                    if (mode != Mode.Controlled || capturing) break;
-                    rx = Math.Clamp(rx + dx, vs.Left, vs.Right - 1);
-                    ry = Math.Clamp(ry + dy, vs.Top, vs.Bottom - 1);
+                    int x = r.ReadInt32(), y = r.ReadInt32();
+                    if (!fromController || capturing) break;
+                    (rx, ry) = (vs.Left + x, vs.Top + y);
                     MoveAbs(rx, ry, vs);
-                    if (Edge.Toward(cfg.PeerSide, dx, dy) && CrossAt(new Point(rx, ry)) is int a) ReturnToPeer(a);
                     break;
                 }
             case Msg.Button:
                 {
                     int btn = r.ReadByte();
                     bool down = r.ReadBoolean();
-                    if (mode != Mode.Controlled) break;
-                    if (btn == 0 && !down && peerHoldsFiles) { peerHoldsFiles = false; RequestDrop(new Point(rx, ry)); break; }
+                    if (!fromController) break;
+                    if (btn == 0 && !down && holder != null) { var h = holder; holder = null; RequestDrop(new Point(rx, ry), h); break; }
                     Native.Button(btn, down);
                     if (btn == 0) injLeftDown = down;
                     break;
@@ -247,32 +254,50 @@ sealed class App : Form
                 {
                     short d = r.ReadInt16();
                     bool h = r.ReadBoolean();
-                    if (mode == Mode.Controlled) Wheel(d, h);
+                    if (fromController) Wheel(d, h);
                     break;
                 }
             case Msg.Key:
                 {
                     ushort vk = r.ReadUInt16(), scan = r.ReadUInt16();
                     bool ext = r.ReadBoolean(), up = r.ReadBoolean();
-                    if (mode != Mode.Controlled) break;
+                    if (!fromController) break;
                     Native.Key(vk, scan, ext, up);
                     if (up) injKeys.Remove((vk, scan, ext)); else injKeys.Add((vk, scan, ext));
                     break;
                 }
-            case Msg.Return:
+            case Msg.Leave:
                 {
-                    var p = EntryPoint(r.ReadInt32());
-                    bool holds = r.ReadBoolean();
-                    if (mode != Mode.Controlling) break;
-                    mode = Mode.Local;
-                    peerHoldsFiles = holds;
-                    ShowCursors();
-                    SetCursorPos(p.X, p.Y);
+                    bool capture = r.ReadBoolean();
+                    if (!fromController) break;
+                    if (capture && injLeftDown) // the cursor leaves mid-drag: find out what is being dragged here
+                    {
+                        capturing = true;
+                        CaptureDrag(new Point(rx, ry), files =>
+                        {
+                            capturing = false;
+                            if (files != null) { heldFiles = files; injLeftDown = false; }
+                            StopControlled();
+                            net.Get(from)?.Send(Msg.Return, Bytes(w => w.Write(files != null)));
+                        });
+                    }
+                    else
+                    {
+                        StopControlled();
+                        if (capture) net.Get(from)?.Send(Msg.Return, Bytes(w => w.Write(false)));
+                    }
                     break;
                 }
-            case Msg.Leave:
-                if (mode == Mode.Controlled) { ReleaseInjected(); mode = Mode.Local; }
-                break;
+            case Msg.Return: // drag report from the PC we are leaving
+                {
+                    bool holds = r.ReadBoolean();
+                    if (!capturing || mode != Mode.Controlling || target?.Id != from) break;
+                    captureTimeout?.Dispose();
+                    capturing = false;
+                    if (holds) holder = from;
+                    SwitchTo(pending.s, pending.x, pending.y);
+                    break;
+                }
             case Msg.ClipText:
                 {
                     var s = Encoding.UTF8.GetString(b);
@@ -287,6 +312,13 @@ sealed class App : Form
                     break;
                 }
         }
+    }
+
+    void StopControlled()
+    {
+        ReleaseInjected();
+        mode = Mode.Local;
+        controller = null;
     }
 
     // ---------------- mouse / keyboard ----------------
@@ -304,17 +336,21 @@ sealed class App : Form
     // Returns true to swallow the event. Runs inside the hook: must stay fast, so network sends only enqueue.
     bool HandleMouse(int msg, MSLLHOOKSTRUCT m)
     {
-        var l = link;
         var pt = new Point(m.pt.X, m.pt.Y);
-        if (mode == Mode.Controlling && l != null)
+        if (mode == Mode.Controlling)
         {
+            var l = net.Get(target?.Id);
+            if (l == null) return true; // link just dropped; OnDisconnected brings the cursor back
             switch (msg)
             {
                 case WM_MOUSEMOVE:
                     int dx = pt.X - center.X, dy = pt.Y - center.Y;
-                    if (dx != 0 || dy != 0) l.Send(Msg.Move, Bytes(w => { w.Write(dx); w.Write(dy); }));
+                    if ((dx != 0 || dy != 0) && !capturing) MoveVirtual(dx, dy);
                     break;
-                case WM_LBUTTONDOWN: case WM_LBUTTONUP: SendButton(l, 0, msg == WM_LBUTTONDOWN); break;
+                case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+                    remoteLeftDown = msg == WM_LBUTTONDOWN;
+                    SendButton(l, 0, remoteLeftDown);
+                    break;
                 case WM_RBUTTONDOWN: case WM_RBUTTONUP: SendButton(l, 1, msg == WM_RBUTTONDOWN); break;
                 case WM_MBUTTONDOWN: case WM_MBUTTONUP: SendButton(l, 2, msg == WM_MBUTTONDOWN); break;
                 case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
@@ -325,10 +361,12 @@ sealed class App : Form
             }
             return true; // side buttons (X1/X2) are swallowed but not forwarded
         }
-        if (mode == Mode.Local && l != null)
+        if (mode == Mode.Local && net.Count > 0)
         {
-            if (msg == WM_MOUSEMOVE && !capturing && CrossAt(pt) is int a) StartSwitchOut(pt, a);
-            if (msg == WM_LBUTTONUP && peerHoldsFiles) { peerHoldsFiles = false; RequestDrop(pt); }
+            if (msg == WM_MOUSEMOVE && !capturing && cfg.Me is Screen me
+                && World.Exit(cfg.Screens, me, pt.X - vs.Left, pt.Y - vs.Top, Usable) is { } exit)
+                StartSwitchOut(pt, exit.s, exit.x, exit.y);
+            if (msg == WM_LBUTTONUP && holder != null) { var hd = holder; holder = null; RequestDrop(pt, hd); }
         }
         return false;
     }
@@ -337,8 +375,8 @@ sealed class App : Form
 
     IntPtr KeyProc(int code, IntPtr wParam, IntPtr lParam)
     {
-        var l = link;
-        if (code >= 0 && mode == Mode.Controlling && l != null)
+        var l = mode == Mode.Controlling ? net.Get(target?.Id) : null;
+        if (code >= 0 && l != null)
         {
             var k = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
             if ((k.flags & LLKHF_INJECTED) == 0)
@@ -355,53 +393,89 @@ sealed class App : Form
     void ForceLocal()
     {
         if (mode != Mode.Controlling) return;
-        mode = Mode.Local;
-        link?.Send(Msg.Leave, []);
-        ShowCursors();
-        SetCursorPos(center.X, center.Y);
+        net.Get(target?.Id)?.Send(Msg.Leave, Bytes(w => w.Write(false)));
+        BackToLocal(center);
     }
 
-    // Cursor hit the edge toward the peer. If a drag is in progress, first learn which files are being dragged.
-    void StartSwitchOut(Point pt, int a)
+    void BackToLocal(Point p)
     {
-        if (LeftDown())
+        target = null;
+        capturing = false;
+        mode = Mode.Local;
+        BeginInvoke(ShowCursors); // may be called from inside the hook: keep slow calls out of it
+        SetCursorPos(p.X, p.Y);
+    }
+
+    // Cursor hit an edge of this screen that touches another PC's screen. If a drag is in progress, first learn
+    // which files are being dragged.
+    void StartSwitchOut(Point pt, Screen u, int x, int y)
+    {
+        if (LeftDown() && holder == null)
         {
             capturing = true;
-            BeginInvoke(() => CaptureDrag(pt, files => { capturing = false; SwitchOut(a, files); }));
+            BeginInvoke(() => CaptureDrag(pt, files =>
+            {
+                capturing = false;
+                if (files != null) { heldFiles = files; holder = cfg.DeviceId; }
+                SwitchOut(u, x, y);
+            }));
         }
-        else SwitchOut(a, null);
+        else SwitchOut(u, x, y);
     }
 
-    void SwitchOut(int a, string[] files)
+    void SwitchOut(Screen u, int x, int y)
     {
-        var l = link;
-        if (l == null) return;
+        if (net.Get(u.Id) == null) return;
         if (LeftDown()) LeftUp(); // a non-file drag (e.g. selecting text) ends here instead of sticking
-        Interlocked.Exchange(ref heldFiles, files);
-        var ps = Screen.PrimaryScreen.Bounds;
+        var ps = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
         center = new Point(ps.X + ps.Width / 2, ps.Y + ps.Height / 2);
         mode = Mode.Controlling;
-        BeginInvoke(HideCursors); // the parked cursor would sit visibly in the middle of this screen; not inside the hook (slow)
+        target = null;
+        BeginInvoke(HideCursors); // the parked cursor would sit visibly in the middle of this screen
         SetCursorPos(center.X, center.Y);
-        l.Send(Msg.Enter, Bytes(w => { w.Write(a); w.Write(files != null); }));
+        SwitchTo(u, x, y);
     }
 
-    void ReturnToPeer(int a)
+    void MoveVirtual(int dx, int dy)
     {
-        if (injLeftDown)
+        var (u, nx, ny) = World.Step(cfg.Screens, target, wx, wy, dx, dy, Usable);
+        if (u.Id == target.Id)
+        {
+            (wx, wy) = (nx, ny);
+            net.Get(u.Id)?.Send(Msg.Move, Bytes(w => { w.Write(nx - u.X); w.Write(ny - u.Y); }));
+            return;
+        }
+        if (remoteLeftDown && holder == null) // a drag started on the target: ask it what is being dragged first
         {
             capturing = true;
-            CaptureDrag(new Point(rx, ry), files => { capturing = false; if (files != null) injLeftDown = false; Finish(files); });
+            pending = (u, nx, ny);
+            net.Get(target.Id)?.Send(Msg.Leave, Bytes(w => w.Write(true)));
+            captureTimeout?.Dispose();
+            var t = captureTimeout = new System.Windows.Forms.Timer { Interval = 2500 };
+            t.Tick += (_, _) =>
+            {
+                t.Dispose();
+                if (!capturing || mode != Mode.Controlling) return;
+                capturing = false;
+                SwitchTo(pending.s, pending.x, pending.y);
+            };
+            t.Start();
+            return;
         }
-        else Finish(null);
+        SwitchTo(u, nx, ny);
+    }
 
-        void Finish(string[] files)
-        {
-            Interlocked.Exchange(ref heldFiles, files);
-            ReleaseInjected();
-            mode = Mode.Local;
-            link?.Send(Msg.Return, Bytes(w => { w.Write(a); w.Write(files != null); }));
-        }
+    // Moves control to screen u at layout point (x, y): another PC, or back to this one.
+    void SwitchTo(Screen u, int x, int y)
+    {
+        if (target != null) net.Get(target.Id)?.Send(Msg.Leave, Bytes(w => w.Write(false)));
+        remoteLeftDown = false;
+        (wx, wy) = (x, y);
+        if (u.Id == cfg.DeviceId) { BackToLocal(new Point(vs.Left + x - u.X, vs.Top + y - u.Y)); return; }
+        var l = net.Get(u.Id);
+        if (l == null) { BackToLocal(center); return; }
+        target = u;
+        l.Send(Msg.Enter, Bytes(w => { w.Write(x - u.X); w.Write(y - u.Y); w.Write(holder ?? ""); }));
     }
 
     void ReleaseInjected()
@@ -437,21 +511,21 @@ sealed class App : Form
 
     // ---------------- file transfer ----------------
 
-    // The drag was released on this PC's screen: remember the folder under the cursor and ask the peer for the files.
-    void RequestDrop(Point pt)
+    // The drag was released on this PC's screen: remember the folder under the cursor and ask the holder for the files.
+    void RequestDrop(Point pt, string from)
     {
+        if (from == cfg.DeviceId) return; // dropped back where it came from
         var h = RootWindowAt(pt); // capture now; resolving the folder (COM) happens outside the hook
         BeginInvoke(() =>
         {
             dropFolder = Files.FolderOf(h) ?? Files.Desktop;
-            link?.Send(Msg.DropRequest, []);
+            net.Get(from)?.Send(Msg.DropRequest, []);
         });
     }
 
-    void SendHeldFiles()
+    void SendHeldFiles(Link l)
     {
         var files = Interlocked.Exchange(ref heldFiles, null);
-        var l = link;
         if (files == null || l == null) return;
         Task.Run(() =>
         {
@@ -483,7 +557,7 @@ sealed class App : Form
         while ((n = fs.Read(buf)) > 0) l.SendBulk(Msg.FileChunk, buf[..n]);
     }
 
-    // receive thread
+    // receive thread. shortcut: one transfer at a time across all peers; fine while only one drag can be in progress.
     void FileRecv(byte t, byte[] b)
     {
         switch (t)
@@ -528,18 +602,17 @@ sealed class App : Form
 
     void OnClipboardChanged()
     {
-        var l = link;
-        if (l == null || DateTime.UtcNow < clipIgnoreUntil) return; // ignore the change we just made ourselves
+        if (net.Count == 0 || DateTime.UtcNow < clipIgnoreUntil) return; // ignore the change we just made ourselves
         try
         {
             if (Clipboard.ContainsText())
-                l.Send(Msg.ClipText, Encoding.UTF8.GetBytes(Clipboard.GetText()));
+                net.SendAll(Msg.ClipText, Encoding.UTF8.GetBytes(Clipboard.GetText()));
             else if (Clipboard.ContainsImage())
             {
                 using var img = Clipboard.GetImage();
                 var ms = new MemoryStream();
                 img.Save(ms, ImageFormat.Png);
-                l.Send(Msg.ClipImage, ms.ToArray()); // silently skipped above Link.MaxBody
+                net.SendAll(Msg.ClipImage, ms.ToArray()); // silently skipped above Link.MaxBody
             }
         }
         catch (ExternalException) { } // clipboard held open by another app
@@ -577,16 +650,30 @@ static class SelfTest
         Check(Files.SafeTarget(root, "a.txt", map) == Path.Combine(root, "a (2).txt"), "rename on collision");
         Directory.Delete(root, true);
 
-        Check(Edge.Cross("right", 100, 1080, 1919, 50, 1920, 1080) == null, "no cross above shared span");
-        Check(Edge.Cross("right", 100, 1080, 1919, 600, 1920, 1080) == 500, "cross maps into peer coords");
-        Check(Edge.Cross("right", 0, 1080, 1918, 600, 1920, 1080) == null, "no cross before the edge");
-        Check(Edge.Cross("top", -200, 2560, 300, 0, 1920, 1080) == 500, "top side uses x");
-        Check(Edge.Entry("left", 500, 1920, 1080) == (2, 500), "entry from left");
-        Check(Edge.Entry("bottom", 5000, 1920, 1080) == (1919, 1077), "entry clamps");
-        // round trip through the mirrored layout: right/+100 on one PC is left/-100 on the other
-        int there = Edge.Cross("right", 100, 1440, 1919, 700, 1920, 1080).Value;
-        var back = Edge.Entry(Edge.Opposite("right"), there, 2560, 1440);
-        Check(back == (2, 600) && Edge.Cross("left", -100, 1080, 0, back.y, 2560, 1440) == 700, "mirrored layout round trip");
+        // layout: [A 1920x1080][B 2560x1440 raised by 200], C (1920x1080) below A
+        var a = new Screen("a", "A", 0, 0, 1920, 1080);
+        var b = new Screen("b", "B", 1920, -200, 2560, 1440);
+        var c = new Screen("c", "C", 0, 1080, 1920, 1080);
+        Screen[] all = [a, b, c];
+        static bool any(Screen s) => true;
+        Check(World.Exit(all, a, 1919, 500, any) is { } e1 && e1.s == b && (e1.x, e1.y) == (1920, 500), "exit right into B");
+        Check(World.Exit(all, a, 900, 1079, any) is { } e2 && e2.s == c, "exit bottom into C");
+        Check(World.Exit(all, a, 0, 500, any) == null, "no screen on the left");
+        Check(World.Exit(all, a, 1919, 500, s => s != b) == null, "disconnected screen blocks");
+        var s1 = World.Step(all, b, 1925, 100, -10, 0, any);
+        Check(s1.s == a && (s1.x, s1.y) == (1915, 100), "step from B back to A");
+        var s2 = World.Step(all, b, 1925, -100, -10, 0, any);
+        Check(s2.s == b && (s2.x, s2.y) == (1920, -100), "slide where nothing is beside B");
+        Check(World.Step(all, b, 1925, 1200, -10, 0, any).s == c, "B's lower left edge touches C");
+        var s3 = World.Step(all, a, 100, 1075, 0, 10, any);
+        Check(s3.s == c && s3.y == 1085, "step down into C");
+        var cfg = new Config { DeviceId = "a" };
+        cfg.EnsureScreen("a", "A", 1920, 1080);
+        cfg.EnsureScreen("b", "B", 2560, 1440);
+        Check(cfg.Screens[1].X == 1920 && cfg.Screens[1].W == 2560, "new screen placed to the right");
+        cfg.AddPeer("b", "B", ["10.0.0.2"]);
+        cfg.RemovePeer("b");
+        Check(cfg.Peers.Count == 0 && cfg.Screens.Count == 1 && cfg.Forgotten.Contains("b"), "remove peer");
 
         var dcfg = new Config { DeviceId = "selftest-responder", Port = 24997 };
         Discovery.StartResponder(dcfg);
