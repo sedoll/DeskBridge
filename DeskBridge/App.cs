@@ -139,6 +139,7 @@ sealed class App : Form
     Screen target;                    // controlling: screen under the cursor
     int wx, wy;                       // controlling: cursor in layout coordinates
     bool remoteLeftDown;              // controlling: left button pressed on the target
+    bool releasedWhileCapturing;      // the drag's button was let go while we were finding out what is dragged
     (Screen s, int x, int y) pending; // controlling: where the cursor goes once the target reports its drag
     System.Windows.Forms.Timer captureTimeout;
     string controller;                // controlled: who is driving this PC
@@ -419,7 +420,7 @@ sealed class App : Form
                     captureTimeout?.Dispose();
                     capturing = false;
                     if (holds) (holder, holderLabel) = (from, r.BaseStream.Position < r.BaseStream.Length ? r.ReadString() : null);
-                    SwitchTo(pending.s, pending.x, pending.y);
+                    FinishCapture();
                     break;
                 }
             case Msg.ClipText:
@@ -469,6 +470,11 @@ sealed class App : Form
         {
             var l = net.Get(target?.Id);
             if (l == null) return true; // link just dropped; OnDisconnected brings the cursor back
+            if (capturing) // asking the target what is dragged: hold the release back, it is replayed where the cursor lands
+            {
+                if (msg == WM_LBUTTONUP) releasedWhileCapturing = true;
+                return true;
+            }
             switch (msg)
             {
                 case WM_MOUSEMOVE:
@@ -480,6 +486,7 @@ sealed class App : Form
                 case WM_LBUTTONDOWN: case WM_LBUTTONUP:
                     remoteLeftDown = msg == WM_LBUTTONDOWN;
                     SendButton(l, 0, remoteLeftDown);
+                    if (!remoteLeftDown) holder = null; // carried files were dropped on the target
                     break;
                 case WM_RBUTTONDOWN: case WM_RBUTTONUP: SendButton(l, 1, msg == WM_RBUTTONDOWN); break;
                 case WM_MBUTTONDOWN: case WM_MBUTTONUP: SendButton(l, 2, msg == WM_MBUTTONDOWN); break;
@@ -490,6 +497,13 @@ sealed class App : Form
                     break;
             }
             return true; // side buttons (X1/X2) are swallowed but not forwarded
+        }
+        if (mode == Mode.Local && capturing && msg == WM_LBUTTONUP)
+        {
+            // let go while we check what is dragged: swallow it, or Explorer would drop (even move) the files right
+            // here at the edge; CaptureDrag ends the drag safely and the drop is replayed on the other PC
+            releasedWhileCapturing = true;
+            return true;
         }
         if (mode == Mode.Local && net.Count > 0)
         {
@@ -546,11 +560,13 @@ sealed class App : Form
         if (LeftDown() && holder == null)
         {
             capturing = true;
+            releasedWhileCapturing = false;
             BeginInvoke(() => CaptureDrag(pt, files =>
             {
                 capturing = false;
                 if (files != null) { heldFiles = files; holder = cfg.DeviceId; holderLabel = Badge.Describe(files); }
                 SwitchOut(u, x, y);
+                if (releasedWhileCapturing) { releasedWhileCapturing = false; DropNow(); }
             }));
         }
         else SwitchOut(u, x, y);
@@ -582,21 +598,40 @@ sealed class App : Form
         if (remoteLeftDown && holder == null) // a drag started on the target: ask it what is being dragged first
         {
             capturing = true;
+            releasedWhileCapturing = false;
             pending = (u, nx, ny);
             net.Get(target.Id)?.Send(Msg.Leave, Bytes(w => w.Write(true)));
             captureTimeout?.Dispose();
-            var t = captureTimeout = new System.Windows.Forms.Timer { Interval = 2500 };
+            var t = captureTimeout = new System.Windows.Forms.Timer { Interval = 4000 };
             t.Tick += (_, _) =>
             {
                 t.Dispose();
                 if (!capturing || mode != Mode.Controlling) return;
                 capturing = false;
-                SwitchTo(pending.s, pending.x, pending.y);
+                FinishCapture();
             };
             t.Start();
             return;
         }
         SwitchTo(u, nx, ny);
+    }
+
+    void FinishCapture()
+    {
+        SwitchTo(pending.s, pending.x, pending.y);
+        if (releasedWhileCapturing) { releasedWhileCapturing = false; DropNow(); }
+    }
+
+    // The button was let go while we were finding out what is dragged: drop where the cursor ended up.
+    void DropNow()
+    {
+        if (holder == null) return;
+        if (mode == Mode.Controlling)
+        {
+            if (net.Get(target?.Id) is Link l) SendButton(l, 0, false); // the target got the holder with Enter: it drops
+            holder = null;
+        }
+        else { var h = holder; holder = null; RequestDrop(Cursor.Position, h); }
     }
 
     // Moves control to screen u at layout point (x, y): another PC, or back to this one.
@@ -634,7 +669,9 @@ sealed class App : Form
         {
             ticks++;
             var got = catcher.Files;
-            if (got == null && ticks < 15) { MoveAbs(pt.X - (ticks % 2), pt.Y, vs); return; }
+            // Explorer starts its drag only after the cursor has moved a little and a short delay: grabbing a file and
+            // flicking to the edge at once used to finish this check before the drag existed, and the files were lost
+            if (got == null && ticks < 30) { MoveAbs(pt.X - (ticks % 2), pt.Y, vs); return; }
             t.Dispose();
             if (got != null) LeftUp();
             var hide = new System.Windows.Forms.Timer { Interval = 150 };
