@@ -71,10 +71,11 @@ sealed class App : Form
     IntPtr mouseHook, keyHook;
 
     // UI-thread state
-    Mode mode = Mode.Local;
+    volatile Mode mode = Mode.Local; // also read and written by the receive thread (Inject)
+    readonly object ctl = new();     // guards the controlled-side state below between the UI and receive threads
     Rectangle vs;
     Point center;
-    bool capturing;
+    volatile bool capturing;
     string holder;                    // PC holding the files of the drag in progress (may be this one), else null
     Screen target;                    // controlling: screen under the cursor
     int wx, wy;                       // controlling: cursor in layout coordinates
@@ -229,89 +230,115 @@ sealed class App : Form
             case Msg.FileStart: case Msg.FileChunk: case Msg.FilesEnd: FileRecv(t, b); return;
             case Msg.DropRequest: SendHeldFiles(net.Get(from)); return;
         }
+        // Input from the controller is injected right here, not on the UI thread: that thread can sit in a modal loop
+        // that only ends with the mouse-up we are about to inject (pressing our own window's close button does that),
+        // and the mouse would freeze.
+        if (Inject(from, t, b)) return;
         BeginInvoke(() => OnUiMessage(from, t, b));
     }
 
+    // Controlled-side input. Any thread; state shared with the UI thread is guarded by ctl. false = needs the UI thread.
+    bool Inject(string from, byte t, byte[] b)
+    {
+        var r = new BinaryReader(new MemoryStream(b));
+        lock (ctl)
+        {
+            bool fromController = mode == Mode.Controlled && from == controller;
+            switch (t)
+            {
+                case Msg.Enter:
+                    if (mode == Mode.Controlling) return false; // another PC's mouse took over: controller state is UI-thread only
+                    EnterControlled(from, r);
+                    return true;
+                case Msg.Move:
+                    {
+                        int x = r.ReadInt32(), y = r.ReadInt32();
+                        if (!fromController || capturing) return true;
+                        (rx, ry) = (vs.Left + x, vs.Top + y);
+                        var err = MoveAbs(rx, ry, vs);
+                        // requested vs actual position: the first few after each entry, failures, or everything in verbose mode
+                        if (Log.Verbose || movesLogged < 5 || (err != null && movesLogged < 30))
+                            Log.Write($"move to ({rx},{ry}) -> cursor {Cursor.Position}" + (err != null ? " FAILED " + err : ""));
+                        movesLogged++;
+                        return true;
+                    }
+                case Msg.Button:
+                    {
+                        int btn = r.ReadByte();
+                        bool down = r.ReadBoolean();
+                        if (!fromController) return true;
+                        if (btn == 0 && !down && holder != null) { var h = holder; holder = null; RequestDrop(new Point(rx, ry), h); return true; }
+                        Native.Button(btn, down);
+                        if (btn == 0) injLeftDown = down;
+                        return true;
+                    }
+                case Msg.Wheel:
+                    {
+                        short d = r.ReadInt16();
+                        bool h = r.ReadBoolean();
+                        if (fromController) Wheel(d, h);
+                        return true;
+                    }
+                case Msg.Key:
+                    {
+                        ushort vk = r.ReadUInt16(), scan = r.ReadUInt16();
+                        bool ext = r.ReadBoolean(), up = r.ReadBoolean();
+                        if (!fromController) return true;
+                        Native.Key(vk, scan, ext, up);
+                        if (up) injKeys.Remove((vk, scan, ext)); else injKeys.Add((vk, scan, ext));
+                        return true;
+                    }
+                case Msg.Leave:
+                    {
+                        bool capture = r.ReadBoolean();
+                        if (!fromController) return true;
+                        if (capture && injLeftDown) return false; // mid-drag: finding out what is dragged needs the UI thread
+                        StopControlled();
+                        if (capture) net.Get(from)?.Send(Msg.Return, Bytes(w => w.Write(false)));
+                        return true;
+                    }
+            }
+        }
+        return false;
+    }
+
+    void EnterControlled(string from, BinaryReader r)
+    {
+        int x = r.ReadInt32(), y = r.ReadInt32();
+        var h = r.ReadString();
+        if (mode == Mode.Controlled && controller != from) ReleaseInjected();
+        holder = h == "" ? null : h;
+        controller = from;
+        mode = Mode.Controlled;
+        (rx, ry) = (vs.Left + x, vs.Top + y);
+        var err = MoveAbs(rx, ry, vs);
+        ForceCursorVisible();
+        movesLogged = 0;
+        Log.Write($"enter from {PeerName(from)}: ({x},{y}) on screen {vs} -> cursor {Cursor.Position}" + (err != null ? " FAILED " + err : ""));
+    }
+
+    // UI thread: what Inject left over, plus everything that isn't controlled-side input.
     void OnUiMessage(string from, byte t, byte[] b)
     {
         var r = new BinaryReader(new MemoryStream(b));
-        bool fromController = mode == Mode.Controlled && from == controller;
         switch (t)
         {
             case Msg.Enter:
-                {
-                    int x = r.ReadInt32(), y = r.ReadInt32();
-                    var h = r.ReadString();
-                    if (mode == Mode.Controlling) BackToLocal(center); // another PC's mouse took over
-                    if (mode == Mode.Controlled && controller != from) ReleaseInjected();
-                    holder = h == "" ? null : h;
-                    controller = from;
-                    mode = Mode.Controlled;
-                    (rx, ry) = (vs.Left + x, vs.Top + y);
-                    var err = MoveAbs(rx, ry, vs);
-                    ForceCursorVisible();
-                    movesLogged = 0;
-                    Log.Write($"enter from {PeerName(from)}: ({x},{y}) on screen {vs} -> cursor {Cursor.Position}" + (err != null ? " FAILED " + err : ""));
-                    break;
-                }
-            case Msg.Move:
-                {
-                    int x = r.ReadInt32(), y = r.ReadInt32();
-                    if (!fromController || capturing) break;
-                    (rx, ry) = (vs.Left + x, vs.Top + y);
-                    var err = MoveAbs(rx, ry, vs);
-                    // requested vs actual position: the first few after each entry, failures, or everything in verbose mode
-                    if (Log.Verbose || movesLogged < 5 || (err != null && movesLogged < 30))
-                        Log.Write($"move to ({rx},{ry}) -> cursor {Cursor.Position}" + (err != null ? " FAILED " + err : ""));
-                    movesLogged++;
-                    break;
-                }
-            case Msg.Button:
-                {
-                    int btn = r.ReadByte();
-                    bool down = r.ReadBoolean();
-                    if (!fromController) break;
-                    if (btn == 0 && !down && holder != null) { var h = holder; holder = null; RequestDrop(new Point(rx, ry), h); break; }
-                    Native.Button(btn, down);
-                    if (btn == 0) injLeftDown = down;
-                    break;
-                }
-            case Msg.Wheel:
-                {
-                    short d = r.ReadInt16();
-                    bool h = r.ReadBoolean();
-                    if (fromController) Wheel(d, h);
-                    break;
-                }
-            case Msg.Key:
-                {
-                    ushort vk = r.ReadUInt16(), scan = r.ReadUInt16();
-                    bool ext = r.ReadBoolean(), up = r.ReadBoolean();
-                    if (!fromController) break;
-                    Native.Key(vk, scan, ext, up);
-                    if (up) injKeys.Remove((vk, scan, ext)); else injKeys.Add((vk, scan, ext));
-                    break;
-                }
+                if (mode == Mode.Controlling) BackToLocal(center);
+                lock (ctl) EnterControlled(from, r);
+                break;
             case Msg.Leave:
                 {
-                    bool capture = r.ReadBoolean();
-                    if (!fromController) break;
-                    if (capture && injLeftDown) // the cursor leaves mid-drag: find out what is being dragged here
+                    if (!r.ReadBoolean() || mode != Mode.Controlled || from != controller) break;
+                    if (!injLeftDown) { StopControlled(); net.Get(from)?.Send(Msg.Return, Bytes(w => w.Write(false))); break; }
+                    capturing = true; // the cursor leaves mid-drag: find out what is being dragged here
+                    CaptureDrag(new Point(rx, ry), files =>
                     {
-                        capturing = true;
-                        CaptureDrag(new Point(rx, ry), files =>
-                        {
-                            capturing = false;
-                            if (files != null) { heldFiles = files; injLeftDown = false; }
-                            StopControlled();
-                            net.Get(from)?.Send(Msg.Return, Bytes(w => w.Write(files != null)));
-                        });
-                    }
-                    else
-                    {
+                        capturing = false;
+                        if (files != null) { heldFiles = files; injLeftDown = false; }
                         StopControlled();
-                        if (capture) net.Get(from)?.Send(Msg.Return, Bytes(w => w.Write(false)));
-                    }
+                        net.Get(from)?.Send(Msg.Return, Bytes(w => w.Write(files != null)));
+                    });
                     break;
                 }
             case Msg.Return: // drag report from the PC we are leaving
@@ -342,9 +369,12 @@ sealed class App : Form
 
     void StopControlled()
     {
-        ReleaseInjected();
-        mode = Mode.Local;
-        controller = null;
+        lock (ctl)
+        {
+            ReleaseInjected();
+            mode = Mode.Local;
+            controller = null;
+        }
     }
 
     // ---------------- mouse / keyboard ----------------
