@@ -238,8 +238,17 @@ sealed class LayoutBox : Control
             g.FillRectangle(b, r);
             g.DrawRectangle(SystemPens.ControlDarkDark, r.X, r.Y, r.Width, r.Height);
             var label = $"{(s.Id == SelfId ? "이 PC" : s.Name)}\n{s.W}×{s.H}";
-            TextRenderer.DrawText(g, label, Font, Rectangle.Round(r), Color.White,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+            var box = Rectangle.Round(r);
+            var f = Font;
+            // shrink the text until a long PC name fits the tile instead of being cut off on both sides
+            while (f.Size > 6 && TextRenderer.MeasureText(g, label, f).Width > box.Width - 4)
+            {
+                var smaller = new Font(Font.FontFamily, f.Size - 0.5f);
+                if (f != Font) f.Dispose();
+                f = smaller;
+            }
+            TextRenderer.DrawText(g, label, f, box, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            if (f != Font) f.Dispose();
         }
     }
 }

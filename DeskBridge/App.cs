@@ -256,6 +256,7 @@ sealed class App : Form
         vs = SystemInformation.VirtualScreen;
         lock (cfg) cfg.EnsureScreen(cfg.DeviceId, Environment.MachineName, vs.Width, vs.Height);
         try { cfg.Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        net.AnnounceSize();
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)

@@ -387,6 +387,34 @@ sealed class Net
 
     record Info(int Proto, string Id, string Name, List<string> Addrs, int W, int H, List<Screen> Screens, long Stamp, List<Peer> Peers);
 
+    byte[] InfoBytes()
+    {
+        var (w, h) = ScreenSize();
+        lock (cfg) return JsonSerializer.SerializeToUtf8Bytes(new Info(ProtoVersion, cfg.DeviceId, Environment.MachineName, MyAddrs(),
+            w, h, cfg.Screens, cfg.LayoutStamp, cfg.Peers));
+    }
+
+    // This PC's resolution changed: tell connected PCs so their layout shows the real size.
+    public void AnnounceSize()
+    {
+        var b = InfoBytes();
+        foreach (var l in links.Values) l.Send(Msg.Info, b);
+    }
+
+    // A later Info from a connected peer only updates its screen size (layout and pairing were settled on connect).
+    void OnResize(string peer, byte[] b)
+    {
+        var i = JsonSerializer.Deserialize<Info>(b);
+        if (i?.Id != peer || i.W <= 0 || i.H <= 0) return;
+        lock (cfg)
+        {
+            cfg.EnsureScreen(peer, i.Name ?? "", i.W, i.H);
+            try { cfg.Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        Log.Write($"{i.Name} resolution now {i.W}x{i.H}");
+        Changed();
+    }
+
     void RunLink(TcpClient c, bool isServer)
     {
         Link l;
@@ -397,14 +425,13 @@ sealed class Net
             if (e is CryptographicException) Notify("다른 PC와 비밀번호가 다릅니다.");
             return;
         }
-        var (w, h) = ScreenSize();
-        l.Send(Msg.Info, JsonSerializer.SerializeToUtf8Bytes(new Info(ProtoVersion, cfg.DeviceId, Environment.MachineName, MyAddrs(),
-            w, h, cfg.Screens, cfg.LayoutStamp, cfg.Peers)));
+        l.Send(Msg.Info, InfoBytes());
         string peer = null; // known once the peer's Info arrives (always its first message)
         try
         {
             l.RunReceive((t, b) =>
             {
+                if (peer != null && t == Msg.Info) { OnResize(peer, b); return; }
                 if (peer != null) { OnMessage(peer, t, b); return; }
                 if (t != Msg.Info || OnInfo(l, b) is not string id) { l.Close(); return; }
                 peer = id;

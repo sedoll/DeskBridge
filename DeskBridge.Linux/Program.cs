@@ -131,7 +131,7 @@ sealed class LinuxApp
     readonly Net net;
     readonly nint dpy;
     readonly nuint root;
-    readonly int w, h, cx, cy;
+    int w, h, cx, cy;
     readonly BlockingCollection<(string from, byte t, byte[] b)> inbox = new();
     readonly HashSet<uint> injKeys = [], injButtons = [];
     Mode mode = Mode.Local;
@@ -147,7 +147,7 @@ sealed class LinuxApp
         this.dpy = dpy;
         root = XDefaultRootWindow(dpy);
         int s = XDefaultScreen(dpy);
-        (w, h) = (XDisplayWidth(dpy, s), XDisplayHeight(dpy, s)); // shortcut: read once; restart after changing resolution
+        (w, h) = (XDisplayWidth(dpy, s), XDisplayHeight(dpy, s));
         (cx, cy) = (w / 2, h / 2);
         net = new Net(cfg)
         {
@@ -171,8 +171,24 @@ sealed class LinuxApp
                 do OnMessage(m.from, m.t, m.b); while (inbox.TryTake(out m));
             if (mode == Mode.Controlling) PumpGrabbed(ev);
             else if (mode == Mode.Local && net.Count > 0) PollEdge();
-            if (Environment.TickCount64 >= nextClip) { nextClip = Environment.TickCount64 + 1000; PollClipboard(); }
+            if (Environment.TickCount64 >= nextClip) { nextClip = Environment.TickCount64 + 1000; PollClipboard(); PollResolution(); }
         }
+    }
+
+    // Resolution can change while running (xrandr, display settings, NoMachine resizing the screen to its window).
+    void PollResolution()
+    {
+        // XDisplayWidth is cached at connect; the root window's geometry is the live size
+        if (XGetGeometry(dpy, root, out _, out _, out _, out uint nw, out uint nh, out _, out _) == 0 || (nw == w && nh == h) || nw == 0) return;
+        Log.Write($"resolution {w}x{h} -> {nw}x{nh}");
+        (w, h) = ((int)nw, (int)nh);
+        (cx, cy) = (w / 2, h / 2);
+        lock (cfg)
+        {
+            cfg.EnsureScreen(cfg.DeviceId, Environment.MachineName, w, h);
+            try { cfg.Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        net.AnnounceSize();
     }
 
     bool Usable(Screen s) => s.Id == cfg.DeviceId || net.Connected(s.Id);
@@ -432,6 +448,7 @@ static class X
     [DllImport(L)] public static extern int XDefaultScreen(nint d);
     [DllImport(L)] public static extern int XDisplayWidth(nint d, int screen);
     [DllImport(L)] public static extern int XDisplayHeight(nint d, int screen);
+    [DllImport(L)] public static extern int XGetGeometry(nint d, nuint drawable, out nuint root, out int x, out int y, out uint w, out uint h, out uint border, out uint depth);
     [DllImport(L)] public static extern bool XQueryPointer(nint d, nuint w, out nuint root, out nuint child, out int rootX, out int rootY, out int winX, out int winY, out uint mask);
     [DllImport(L)] public static extern int XGrabPointer(nint d, nuint w, bool ownerEvents, uint mask, int pointerMode, int keyboardMode, nuint confine, nuint cursor, nuint time);
     [DllImport(L)] public static extern int XUngrabPointer(nint d, nuint time);
